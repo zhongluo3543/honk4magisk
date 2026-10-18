@@ -1,0 +1,562 @@
+#!/system/bin/sh
+# honk4magisk control script. Safe to run as root from a terminal or
+# KernelSU's action button.
+
+umask 0077
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+. "$SCRIPT_DIR/common.sh"
+. "$SCRIPT_DIR/preflight.sh"
+
+usage() {
+    cat <<'EOF'
+honk4magisk control
+
+  honk-ctl start [--boot]   validate, start honk-core, wait for the API
+  honk-ctl stop             stop the engine and restore Private DNS
+  honk-ctl restart          stop + start
+  honk-ctl reload           SIGHUP the running engine (config re-apply)
+  honk-ctl status           show a one-screen status
+  honk-ctl diag             write /data/adb/honk/run/diag.txt for support
+  honk-ctl log [N]          tail the engine and service logs
+  honk-ctl ui               open doona at 127.0.0.1:9527/ui/ via am
+  honk-ctl watch            background VPN/module watcher (used by service.sh)
+  honk-ctl unwatch          stop the background watcher
+  honk-ctl repair           unwatch, stop, restore DNS, remove stale datapath/lock
+  honk-ctl fetch-binary     download HONK_BIN_URL (sha256-checked) if set
+  honk-ctl fetch-geo        download geosite.dat/geoip.dat into /data/adb/honk
+  honk-ctl version          print honk-core --version
+
+Config: /data/adb/honk/config.dae and config.d/*.dae
+Runtime: /data/adb/honk/run/{honk.log,service.log,diag.txt}
+EOF
+}
+
+start_engine_inner() {
+    boot=${1:-}
+    source_conf
+    if [ -f "$MODDIR/disable" ]; then
+        log ERROR "module is disabled ($MODDIR/disable); not starting"
+        return 1
+    fi
+    if is_running; then
+        log INFO "honk-core already running (PID $(read_pid))"
+        return 0
+    fi
+    ensure_dirs || { log ERROR "cannot create $HONK_DIR"; return 1; }
+    save_selinux
+    if ! preflight; then
+        restore_selinux
+        return 1
+    fi
+    if [ "$HONK_PAUSE_ON_VPN" = "1" ] && detect_vpn; then
+        log WARN "VPN-like interface owns the default route; pausing honk"
+        restore_selinux
+        return 2
+    fi
+    if ! update_wan_config; then
+        restore_selinux
+        return 1
+    fi
+    active_wan=$(default_iface)
+    if [ -n "$active_wan" ]; then
+        printf '%s\n' "$active_wan" > "$HONK_RUN/wan"
+    else
+        rm -f "$HONK_RUN/wan"
+    fi
+    if ! prepare_ca_bundle; then
+        log WARN "no system CA bundle; honk-core will use its bundled webpki roots"
+    fi
+    if ! mount_bpf; then
+        restore_selinux
+        return 1
+    fi
+    save_private_dns
+    flush_oem_fw
+    rotate_log
+    rm -f "$HONK_PID"
+
+    export HONK_ALLOW_LEGACY_KERNEL HONK_SKIP_CGROUP
+    export RUST_LOG="${RUST_LOG:-$HONK_LOG_LEVEL}"
+    if [ -r /sys/kernel/btf/vmlinux ]; then
+        export HONK_VMLINUX_BTF=/sys/kernel/btf/vmlinux
+    fi
+
+    [ -f "$HONK_LOCK" ] && chmod 0600 "$HONK_LOCK" 2>/dev/null
+    # Android often ships a tiny RLIMIT_MEMLOCK (64 KiB). Root can raise it;
+    # this must happen before exec so the BPF map loader inherits it.
+    ulimit -l unlimited 2>/dev/null || log WARN "could not raise RLIMIT_MEMLOCK; BPF map creation may fail"
+    log INFO "starting $HONK_BIN (legacy_kernel=$HONK_ALLOW_LEGACY_KERNEL skip_cgroup=$HONK_SKIP_CGROUP pin=$HONK_PIN wan=$(default_iface))"
+    if have nohup; then
+        nohup "$HONK_BIN" \
+            --config "$HONK_CONF" \
+            --data-dir "$HONK_DIR" \
+            --bpf-pin-root "$HONK_PIN" \
+            --log-file "$HONK_LOG" \
+            >> "$HONK_SERVICE_LOG" 2>&1 &
+    else
+        "$HONK_BIN" \
+            --config "$HONK_CONF" \
+            --data-dir "$HONK_DIR" \
+            --bpf-pin-root "$HONK_PIN" \
+            --log-file "$HONK_LOG" \
+            >> "$HONK_SERVICE_LOG" 2>&1 &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" > "$HONK_PID"
+    chmod 0600 "$HONK_LOCK" 2>/dev/null
+
+    if wait_api 60; then
+        if ! connectivity_ok; then
+            log ERROR "post-start connectivity self-test failed; rolling back (set HONK_SELF_TEST=0 to skip)"
+            [ -f "$HONK_LOG" ] && tail -n 40 "$HONK_LOG" >> "$HONK_SERVICE_LOG" 2>/dev/null
+            rollback_engine
+            return 1
+        fi
+        log INFO "honk-core is running (PID $pid); doona: $(api_url)"
+        start_watcher
+        return 0
+    fi
+    if pid_is_alive "$pid"; then
+        log WARN "honk-core (PID $pid) is alive but its API is not ready after 60s; keeping it running"
+        return 0
+    fi
+    log ERROR "honk-core exited during startup; last log lines:"
+    [ -f "$HONK_LOG" ] && tail -n 40 "$HONK_LOG" >> "$HONK_SERVICE_LOG" 2>/dev/null
+    rollback_engine
+    return 1
+}
+
+# Serialize starts: the watcher, the service and the WebUI can all call this
+# at the same time after a network change. Without the lock they race on
+# dae0/BPF pins and produce `BPF_OBJ_PIN: Operation not permitted`.
+start_engine() {
+    ensure_dirs >/dev/null 2>&1 || true
+    if [ "${HONK_WATCH_LOOP:-0}" = "1" ]; then
+        if [ -f "$HONK_RUN/stopped" ]; then
+            log INFO "manual stop flag is set; watcher will not start honk"
+            return 1
+        fi
+    else
+        rm -f "$HONK_RUN/stopped"
+    fi
+    lock="$HONK_RUN/start.lock"
+    if ! mkdir "$lock" 2>/dev/null; then
+        owner=$(cat "$lock/pid" 2>/dev/null)
+        [ -z "$owner" ] && sleep 1 && owner=$(cat "$lock/pid" 2>/dev/null)
+        if [ -n "$owner" ] && pid_is_alive "$owner"; then
+            log WARN "another start is already in progress (PID $owner); skipping"
+            return 0
+        fi
+        rm -rf "$lock"
+        mkdir "$lock" 2>/dev/null || return 0
+    fi
+    printf '%s\n' "$$" > "$lock/pid"
+    ( start_engine_inner "$@" )
+    rc=$?
+    rm -rf "$lock"
+    return "$rc"
+}
+
+rollback_engine() {
+    pid=$(read_pid 2>/dev/null)
+    if [ -n "$pid" ] && pid_is_alive "$pid"; then
+        kill_quietly "$pid"
+    fi
+    rm -f "$HONK_PID"
+    restore_private_dns
+    restore_selinux
+    cleanup_datapath
+    umount_bpf
+}
+
+unwatch_engine() {
+    if [ -f "$HONK_WATCH_PID" ]; then
+        pid=$(cat "$HONK_WATCH_PID" 2>/dev/null)
+        if pid_is_alive "$pid" && proc_cmdline "$pid" | grep -q 'honk-ctl'; then
+            kill -TERM "$pid" 2>/dev/null
+            log INFO "stopped watcher (PID $pid)"
+        fi
+        rm -f "$HONK_WATCH_PID"
+    fi
+}
+
+stop_engine() {
+    source_conf
+    quiet=${1:-}
+    if [ "${HONK_FROM_WATCH:-0}" != "1" ]; then
+        # Manual stop wins over the watcher. Set the flag before killing
+        # watchers so a concurrent watcher tick cannot restart the engine;
+        # kill every watcher, not just the one in watch.pid.
+        ensure_dirs >/dev/null 2>&1 || true
+        printf 'manual\n' > "$HONK_RUN/stopped"
+        unwatch_engine
+        kill_all_matching "$HONK_DIR/scripts/honk-ctl watch"
+    fi
+    if is_running; then
+        pid=$(read_pid)
+        log INFO "stopping honk-core (PID $pid)"
+        kill_quietly "$pid"
+        [ -z "$quiet" ] && log INFO "honk-core stopped"
+    else
+        [ -z "$quiet" ] && log INFO "honk-core is not running"
+    fi
+    # Recover orphan engines whose PID file was lost, and duplicate instances
+    # started before the lock existed.
+    kill_all_matching "$HONK_BIN"
+    i=0
+    while matching_alive "$HONK_BIN" && [ "$i" -lt 30 ]; do
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if matching_alive "$HONK_BIN"; then
+        log WARN "honk-core did not exit in 15s; sending SIGKILL"
+        kill_all_matching "$HONK_BIN" KILL
+        sleep 1
+    fi
+    rm -f "$HONK_PID"
+    cleanup_datapath
+    restore_private_dns
+    restore_selinux
+    umount_bpf
+    return 0
+}
+
+reload_engine() {
+    source_conf
+    if ! is_running; then
+        log ERROR "honk-core is not running"
+        return 1
+    fi
+    current_wan=$(default_iface)
+    active_wan=$(cat "$HONK_RUN/wan" 2>/dev/null)
+    if [ "$HONK_WAN_AUTO" = "1" ] && [ -n "$current_wan" ] \
+        && [ -n "$active_wan" ] && [ "$current_wan" != "$active_wan" ]; then
+        log INFO "default interface changed $active_wan -> $current_wan; restarting instead of SIGHUP"
+        HONK_FROM_WATCH=1
+        stop_engine quiet
+        start_engine
+        return $?
+    fi
+    if ! update_wan_config; then
+        log ERROR "refusing to reload with an inconsistent wan_interface"
+        return 1
+    fi
+    pid=$(read_pid)
+    if kill -HUP "$pid" 2>/dev/null; then
+        log INFO "sent SIGHUP to $pid; check $HONK_LOG for applied/rejected"
+        return 0
+    fi
+    log ERROR "failed to signal $pid"
+    return 1
+}
+
+status_engine() {
+    source_conf
+    printf 'honk4magisk\n'
+    printf '  module:      %s\n' "$MODDIR"
+    [ -f "$MODDIR/disable" ] && printf '  module state: disabled (disable file present)\n'
+    printf '  kernel:      %s\n' "$(uname -r 2>/dev/null)"
+    printf '  binary:      %s\n' "$HONK_BIN"
+    if [ -x "$HONK_BIN" ]; then
+        printf '  version:     %s\n' "$("$HONK_BIN" --version 2>/dev/null | head -n 1)"
+    fi
+    if is_running; then
+        printf '  running:     yes (PID %s)\n' "$(read_pid)"
+    else
+        printf '  running:     no\n'
+    fi
+    printf '  doona:       %s\n' "$(api_url)"
+    iface=$(default_iface)
+    printf '  wan:         %s\n' "${iface:-none}"
+    if detect_vpn; then
+        printf '  vpn:         detected\n'
+    else
+        printf '  vpn:         none\n'
+    fi
+    printf '  private dns: %s\n' "$(settings get global private_dns_mode 2>/dev/null)"
+    printf '  selinux:     %s\n' "$(getenforce 2>/dev/null)"
+    printf '  logs:        %s\n' "$HONK_LOG"
+    printf '  service log: %s\n' "$HONK_SERVICE_LOG"
+}
+
+diag_shell() {
+    title=$1
+    cmd=$2
+    {
+        printf '\n===== %s =====\n' "$title"
+        sh -c "$cmd" 2>&1 | head -n 250
+    } >> "$HONK_DIAG"
+}
+
+diag_engine() {
+    source_conf
+    diag_iface=$(default_iface)
+    mkdir -p "$HONK_RUN"
+    : > "$HONK_DIAG"
+    {
+        printf 'honk4magisk diagnostics\n'
+        printf 'generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+        printf 'script: %s\n' "$0"
+        printf 'module: %s\n' "$MODDIR"
+    } >> "$HONK_DIAG"
+
+    diag_shell "uname" "uname -a; cat /proc/version"
+    diag_shell "android props" "getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.device; getprop ro.product.model"
+    diag_shell "selinux" "getenforce; id"
+    diag_shell "kernel cfg" "if [ -r /proc/config.gz ]; then zcat /proc/config.gz | grep -E 'CONFIG_(BPF|DEBUG_INFO_BTF|NET_CLS|NET_SCH|VETH|NET_NS|NF_TABLES|NFT_|NETFILTER_NETLINK)'; else echo '/proc/config.gz unavailable'; fi"
+    diag_shell "btf" "ls -l /sys/kernel/btf/vmlinux 2>&1; ls /sys/kernel/btf 2>&1 | head"
+    diag_shell "mounts" "grep -E ' (bpf|cgroup2?|debugfs) ' /proc/mounts; mountpoint /sys/fs/bpf 2>&1"
+    diag_shell "links" "ip -o link 2>&1"
+    diag_shell "routes v4" "ip -4 route 2>&1; cat /proc/net/route 2>&1"
+    diag_shell "routes v6" "ip -6 route 2>&1"
+    diag_shell "rules" "ip rule 2>&1"
+    diag_shell "sysctls" "cat /proc/sys/net/ipv4/ip_forward 2>&1; cat /proc/sys/net/ipv6/conf/all/forwarding 2>&1; cat /proc/sys/net/ipv4/conf/all/rp_filter 2>&1"
+    diag_shell "mark routes" "ip route get 223.5.5.5 mark 0x200000 2>&1; ip route get 223.5.5.5 2>&1; ip -6 route get 2001:4860:4860::8888 mark 0x200000 2>&1"
+    diag_shell "qdisc" "iface='$diag_iface'; echo \"iface=\$iface\"; [ -n \"\$iface\" ] && tc qdisc show dev \"\$iface\" 2>&1; [ -n \"\$iface\" ] && tc filter show dev \"\$iface\" egress 2>&1 | head -n 80"
+    diag_shell "iptables nat" "iptables -t nat -S 2>&1 | head -n 200; ip6tables -t nat -S 2>&1 | head -n 100"
+    diag_shell "iptables filter" "iptables -t filter -S 2>&1 | head -n 200; ip6tables -t filter -S 2>&1 | head -n 100"
+    diag_shell "honk dirs" "ls -la /data/adb/honk 2>&1; ls -la /data/adb/honk/run 2>&1; ls -la /data/adb/honk/bpf 2>&1; ls -la /sys/fs/bpf/honk4magisk 2>&1"
+    diag_shell "ca bundle" "ls -l $HONK_CA_BUNDLE 2>&1; grep -c 'BEGIN CERTIFICATE' $HONK_CA_BUNDLE 2>&1; ls -d /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts 2>&1"
+    diag_shell "honk process" "ps -A 2>&1 | grep -E 'honk|PID' | head -n 30; cat /data/adb/honk/run/honk.pid 2>&1"
+    diag_shell "honk version" "$HONK_BIN --version 2>&1"
+    diag_shell "honk log" "tail -n 250 $HONK_LOG 2>&1"
+    diag_shell "service log" "tail -n 150 $HONK_SERVICE_LOG 2>&1"
+    diag_shell "private dns" "settings get global private_dns_mode 2>&1; settings get global private_dns_specifier 2>&1"
+    diag_shell "api" "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 http://127.0.0.1:$HONK_API_PORT/api; elif command -v wget >/dev/null 2>&1; then wget -q -T 3 -O - http://127.0.0.1:$HONK_API_PORT/api; else echo 'no curl/wget'; fi"
+    diag_shell "dmesg" "dmesg 2>&1 | tail -n 120"
+    diag_shell "logcat" "logcat -d -t 300 2>&1 | grep -iE 'honk|bpf|avc: denied' | tail -n 120"
+
+    printf '\ndiagnostics written to %s\n' "$HONK_DIAG"
+    head -n 30 "$HONK_DIAG"
+}
+
+start_watcher() {
+    # A watcher's start_engine must never spawn another watcher.
+    [ "${HONK_WATCH_LOOP:-0}" = "1" ] && return 0
+    if [ -f "$HONK_WATCH_PID" ]; then
+        old=$(cat "$HONK_WATCH_PID" 2>/dev/null)
+        if pid_is_alive "$old" && proc_cmdline "$old" | grep -q 'honk-ctl'; then
+            return 0
+        fi
+    fi
+    if have nohup; then
+        nohup "$SCRIPT_DIR/honk-ctl" watch >> "$HONK_RUN/watch.log" 2>&1 &
+    else
+        "$SCRIPT_DIR/honk-ctl" watch >> "$HONK_RUN/watch.log" 2>&1 &
+    fi
+}
+
+watch_engine() {
+    source_conf
+    lock="$HONK_RUN/watch.lock"
+    if ! mkdir "$lock" 2>/dev/null; then
+        owner=$(cat "$lock/pid" 2>/dev/null)
+        [ -z "$owner" ] && sleep 1 && owner=$(cat "$lock/pid" 2>/dev/null)
+        if [ -n "$owner" ] && pid_is_alive "$owner"; then
+            log INFO "watcher already running (PID $owner)"
+            return 0
+        fi
+        rm -rf "$lock"
+        mkdir "$lock" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$$" > "$lock/pid"
+    if [ -f "$HONK_WATCH_PID" ]; then
+        old=$(cat "$HONK_WATCH_PID" 2>/dev/null)
+        if pid_is_alive "$old"; then
+            log INFO "watcher already running (PID $old)"
+            rm -rf "$lock"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$$" > "$HONK_WATCH_PID"
+    trap 'rm -f "$HONK_WATCH_PID"; rm -rf "$HONK_RUN/watch.lock"; exit 0' TERM INT
+    failures=0
+    export HONK_WATCH_LOOP=1
+    last_iface=$(default_iface)
+    candidate_iface=""
+    candidate_count=0
+    log INFO "watcher started (PID $$, wan=${last_iface:-none})"
+    while :; do
+        if [ ! -d "$MODDIR" ] || [ -f "$MODDIR/disable" ]; then
+            log INFO "module removed/disabled; stopping"
+            HONK_FROM_WATCH=1
+            stop_engine quiet
+            break
+        fi
+        if [ -f "$HONK_RUN/stopped" ]; then
+            log INFO "manual stop flag detected; watcher exiting"
+            break
+        fi
+        if [ "$HONK_PAUSE_ON_VPN" = "1" ] && detect_vpn; then
+            if is_running; then
+                log INFO "VPN detected; pausing honk"
+                HONK_FROM_WATCH=1
+                stop_engine quiet
+                printf 'vpn\n' > "$HONK_RUN/paused"
+            fi
+            sleep 10
+            continue
+        fi
+        current_iface=$(default_iface)
+        # Android mobile data exposes several rmnet_dataN interfaces in quick
+        # succession; require the new default to stay stable for 6 ticks
+        # (60 s) before restarting the datapath.
+        if [ "$current_iface" = "$last_iface" ]; then
+            candidate_iface=""
+            candidate_count=0
+        elif [ "$current_iface" = "$candidate_iface" ]; then
+            candidate_count=$((candidate_count + 1))
+        else
+            candidate_iface=$current_iface
+            candidate_count=1
+        fi
+        if [ "$HONK_WAN_AUTO" = "1" ] && [ -n "$current_iface" ] \
+            && [ "$candidate_count" -ge 6 ]; then
+            log INFO "default interface stable at $current_iface (was ${last_iface:-none}); restarting honk"
+            last_iface=$current_iface
+            candidate_iface=""
+            candidate_count=0
+            if is_running; then
+                HONK_FROM_WATCH=1
+                stop_engine quiet
+            fi
+        fi
+        if ! is_running; then
+            rm -f "$HONK_RUN/paused"
+            if start_engine; then
+                failures=0
+            else
+                failures=$((failures + 1))
+                if [ "$failures" -ge 3 ]; then
+                    log ERROR "three consecutive starts failed; stopping the watcher to avoid a restart storm"
+                    printf 'failure-limit\n' > "$HONK_RUN/stopped"
+                    break
+                fi
+                [ "$failures" -gt 1 ] && sleep 30 || sleep 10
+                continue
+            fi
+        fi
+        sleep 10
+    done
+    rm -f "$HONK_WATCH_PID"
+    rm -rf "$HONK_RUN/watch.lock"
+}
+
+repair_engine() {
+    unwatch_engine
+    stop_engine quiet
+    restore_private_dns
+    restore_selinux
+    cleanup_datapath
+    rm -f "$HONK_PID" "$HONK_LOCK" "$HONK_RUN/bpf-mounted"
+    if mountpoint_check "$HONK_PIN"; then
+        umount "$HONK_PIN" >/dev/null 2>&1
+    fi
+    log INFO "repair complete; start with: honk-ctl start"
+}
+
+fetch_binary() {
+    source_conf
+    if [ -z "$HONK_BIN_URL" ]; then
+        log ERROR "HONK_BIN_URL is empty in $HONK_DIR/honk.conf"
+        return 1
+    fi
+    tmp="${TMPDIR:-/data/local/tmp}/honk-core-download.$$"
+    mkdir -p "$(dirname "$tmp")"
+    log INFO "downloading $HONK_BIN_URL"
+    if have curl; then
+        curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$HONK_BIN_URL" || { rm -f "$tmp"; return 1; }
+    elif have wget; then
+        wget -O "$tmp" "$HONK_BIN_URL" || { rm -f "$tmp"; return 1; }
+    else
+        log ERROR "neither curl nor wget is available"
+        return 1
+    fi
+    if [ -n "$HONK_BIN_SHA256" ]; then
+        got=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
+        [ "$got" = "$HONK_BIN_SHA256" ] || { log ERROR "sha256 mismatch: got $got"; rm -f "$tmp"; return 1; }
+    fi
+    mkdir -p "$HONK_DIR/bin"
+    case "$HONK_BIN_URL" in
+        *.tar.gz|*.tgz)
+            unpack="${TMPDIR:-/data/local/tmp}/honk-core-unpack.$$"
+            rm -rf "$unpack"; mkdir -p "$unpack"
+            tar -xzf "$tmp" -C "$unpack" || { rm -rf "$tmp" "$unpack"; return 1; }
+            found=$(find "$unpack" -type f -name honk-core | head -n 1)
+            [ -n "$found" ] || { log ERROR "honk-core not found in archive"; rm -rf "$tmp" "$unpack"; return 1; }
+            cp -f "$found" "$HONK_BIN"
+            rm -rf "$tmp" "$unpack"
+            ;;
+        *)
+            cp -f "$tmp" "$HONK_BIN"
+            rm -f "$tmp"
+            ;;
+    esac
+    chmod 0755 "$HONK_BIN"
+    log INFO "installed $HONK_BIN"
+    "$HONK_BIN" --version 2>&1 | head -n 1
+}
+
+fetch_geo() {
+    source_conf
+    base=${HONK_GEO_BASE%/}
+    if [ -z "$base" ]; then
+        log ERROR "HONK_GEO_BASE is empty"
+        return 1
+    fi
+    if ! have curl && ! have wget; then
+        log ERROR "neither curl nor wget is available"
+        return 1
+    fi
+    for name in geosite geoip; do
+        url="$base/$name.dat"
+        tmp="$HONK_DIR/$name.dat.tmp"
+        log INFO "downloading $url"
+        if have curl; then
+            curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        else
+            wget -O "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+        fi
+        size=$(wc -c < "$tmp" 2>/dev/null | tr -d ' ')
+        case "$size" in
+            ''|*[!0-9]*) size=0 ;;
+        esac
+        if [ "$size" -lt 100000 ]; then
+            log ERROR "$name.dat looks truncated ($size bytes)"
+            rm -f "$tmp"
+            return 1
+        fi
+        mv -f "$tmp" "$HONK_DIR/$name.dat" || { rm -f "$tmp"; return 1; }
+        chmod 0600 "$HONK_DIR/$name.dat" 2>/dev/null
+        log INFO "$name.dat installed ($size bytes)"
+    done
+    if is_running; then
+        log INFO "restarting honk-core to load the new geo assets"
+        stop_engine quiet
+        start_engine
+        return $?
+    fi
+    log INFO "geo assets installed; they will load on the next start"
+    return 0
+}
+
+cmd=${1:-}
+case "$cmd" in
+    start) shift; start_engine "$@" ;;
+    stop) shift; stop_engine "$@" ;;
+    restart) shift; stop_engine quiet; start_engine "$@"; start_watcher ;;
+    reload) reload_engine ;;
+    status) status_engine ;;
+    diag) diag_engine ;;
+    log) shift; n=${1:-120}; tail -n "$n" "$HONK_LOG" 2>/dev/null; printf '\n--- service ---\n'; tail -n "$n" "$HONK_SERVICE_LOG" 2>/dev/null ;;
+    ui) url=$(api_url); if am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1; then log INFO "opened $url"; else printf '%s\n' "$url"; fi ;;
+    watch) watch_engine ;;
+    unwatch) unwatch_engine ;;
+    repair) repair_engine ;;
+    fetch-binary) fetch_binary ;;
+    fetch-geo) fetch_geo ;;
+    version) source_conf; "$HONK_BIN" --version 2>&1 ;;
+    help|-h|--help|'' ) usage ;;
+    *) usage; exit 2 ;;
+esac

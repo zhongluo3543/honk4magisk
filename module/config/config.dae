@@ -1,0 +1,109 @@
+# honk4magisk configuration. Doona reads and writes this single file.
+#
+# WAN-only: intercept every TCP/UDP flow originated by the phone.
+# No config.d/ include is used.
+
+global {
+    data_dir: '/data/adb/honk'
+    log_level: info
+    log_file: 'run/honk.log'
+
+    wan_interface: auto
+    # Android GKI does not ship nftables; honk's NFQUEUE staging needs it.
+    # WAN-originated traffic uses the TPROXY/sk_lookup path instead.
+    nfqueue_enable: false
+
+    # Android reserves the low 16 fwmark bits for netId. 0x100 would be read
+    # as netId 256 and break honk's own dials; bit 21 is outside every field
+    # netd consults.
+    so_mark_from_dae: 0x200000
+
+    dial_mode: domain
+    bootstrap_resolver: '119.29.29.29:53'
+    check_interval: 300s
+    check_tolerance: 50ms
+    tcp_check_url: 'https://www.gstatic.com/generate_204'
+    tcp_check_http_method: HEAD
+    udp_check_dns: '119.29.29.29:53', '223.6.6.6:53'
+    preconnect_node_count: 4
+    udp_warm_node_count: 0
+    max_concurrent_dials: 64
+    store_subscribe: true
+}
+
+experimental {
+    native_api {
+        enabled: true
+        listen: '127.0.0.1:9527'
+        # Password login (first launch) plus config editing through doona.
+        password_auth: true
+        allow_anonymous_loopback: false
+        config_write: true
+        # The pinned patched build embeds doona (native-ui feature).
+        ui: 'embedded'
+        record_flows: true
+        record_traffic: true
+        record_memory: true
+        record_logs: true
+        record_dns_log: true
+    }
+}
+
+dns {
+    upstream {
+        cn: 'udp://119.29.29.29:53' -> direct
+        intl: 'udp://1.1.1.1:53' -> direct
+    }
+    routing {
+        request {
+            fallback: cn
+        }
+        response {
+            fallback: accept
+        }
+    }
+}
+
+assets {
+    geodata {
+        geosite: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat'
+        geoip: 'https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat'
+        route: direct
+    }
+}
+
+routing {
+    dip(224.0.0.0/3, 'ff00::/8', geoip: private) -> direct
+    domain(geosite: category-bank-cn, geosite: boc@!cn, geosite: synology) -> direct
+
+    # block quic, if u node has poor quic support, enable this line
+    # l4proto(udp) && dport(443) -> block
+
+    domain(geosite: spotify) -> proxy
+    domain(geosite: category-doh) -> proxy
+    domain(geosite: tiktok) -> proxy
+    domain(geosite: category-ai-!cn, geosite: github) -> proxy
+    domain(geosite: gfw) -> proxy
+
+    dip(geoip: telegram) -> proxy
+
+    dip(geoip: cn) -> direct
+    # geoip:cn always using chiness asn, can use domain rule to override
+    # domain(geosite: cn) -> direct
+
+    # using proxy for ssh, http, https, and common ports, avoid (bt, or other p2p)
+    # dport(22, 80, 443, 8080, 6443, 9090) -> proxy
+
+    # fallback: direct
+    fallback: proxy
+}
+
+# Add nodes here; doona reads and writes this file.
+node {
+}
+
+group {
+    proxy {
+    }
+}
+

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>honk4magisk</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <div class="logo">h</div>
+      <div>
+        <h1>honk4magisk</h1>
+        <p class="sub">eBPF 透明代理 · honk-core + doona</p>
+      </div>
+    </div>
+
+    <p class="hint">
+      控制面板由 honk 内置的 doona 提供。首次打开需要创建管理员账户。
+    </p>
+
+    <a class="primary" href="http://127.0.0.1:9527/ui/" target="_blank" rel="noopener">
+      打开 doona
+    </a>
+    <button class="secondary" id="copy" type="button">复制地址</button>
+
+    <div class="row">
+      <button class="secondary" id="start" type="button">启动 honk</button>
+      <button class="secondary" id="stop" type="button">停止</button>
+    </div>
+    <button class="secondary" id="geo" type="button">下载/更新 geo</button>
+    <button class="secondary" id="refresh" type="button">刷新状态</button>
+
+    <div class="url" id="url">http://127.0.0.1:9527/ui/</div>
+
+    <div class="status" id="status">
+      <span class="dot"></span>
+      <span id="status-text">正在检查…</span>
+    </div>
+
+    <pre id="output" hidden></pre>
+
+    <p class="hint" style="margin-top:12px">
+      geo 下载约 28 MB（geosite.dat + geoip.dat），完成后会自动重启 honk-core。
+    </p>
+
+    <details>
+      <summary>管理器内打不开？</summary>
+      <p>
+        部分 KernelSU WebUI 会拦截明文 HTTP。请把上面的地址复制到 Chrome/Edge
+        打开；或者使用 <code>su -c 'honk-ctl ui'</code>。
+      </p>
+    </details>
+
+    <details>
+      <summary>常用命令</summary>
+      <pre>su -c 'honk-ctl status'
+su -c 'honk-ctl start'
+su -c 'honk-ctl stop'
+su -c 'honk-ctl fetch-geo'
+su -c 'honk-ctl diag'</pre>
+    </details>
+
+    <p class="foot">
+      配置目录：<code>/data/adb/honk</code> · 日志：<code>/data/adb/honk/run</code>
+    </p>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

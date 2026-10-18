@@ -1,0 +1,7 @@
+dist/
+build/
+honk-src/
+module/bin/honk-core
+__pycache__/
+*.pyc
+*.zip

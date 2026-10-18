@@ -1,0 +1,147 @@
+name: build-module
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  HONK_TAG: debug.2026.10.15.native-api.1
+  HONK_TARGET: aarch64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libbpf-dev pkg-config cmake libclang-dev zstd curl zip
+
+      - name: Fetch pinned honk source
+        run: |
+          set -euo pipefail
+          mkdir -p honk-src
+          curl -fsSL --retry 3 -o /tmp/honk.tar.gz \
+            "https://github.com/Glassyiris/honk/archive/refs/tags/${HONK_TAG}.tar.gz"
+          tar -xzf /tmp/honk.tar.gz -C honk-src --strip-components=1
+
+      - name: Apply Android 6.6 compatibility patches
+        run: |
+          python3 scripts/patch-honk.py --src honk-src
+          python3 scripts/patch-ebpf-stack.py --src honk-src
+
+      - name: Read pinned Rust toolchains
+        id: tc
+        run: |
+          echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust stable + target
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ steps.tc.outputs.stable }}" \
+            --profile minimal --component rustfmt --component clippy \
+            --target "${HONK_TARGET}"
+          rustup run "${{ steps.tc.outputs.stable }}" rustc --version
+
+      - name: Install pinned Rust nightly for eBPF
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ steps.tc.outputs.ebpf }}" \
+            --profile minimal --component rust-src --component llvm-tools
+          rustup run "${{ steps.tc.outputs.ebpf }}" rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            honk-src -> target
+            honk-src/crates/honk-ebpf -> target
+
+      - name: Install pinned bpf-linker
+        run: |
+          set -euo pipefail
+          source honk-src/.github/ci/pins.env
+          curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc /tmp/bpf-linker.tar.zst | tar -xf - -C "$HOME/.cargo/bin"
+          bpf-linker --version
+
+      - name: Build eBPF object
+        run: |
+          set -euo pipefail
+          cd honk-src/crates/honk-ebpf
+          cargo build --release -Zbuild-std=core --target bpfel-unknown-none
+          readelf -S target/bpfel-unknown-none/release/honk-ebpf | grep -q '\.BTF'
+
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Fetch embedded doona
+        run: |
+          set -euo pipefail
+          cd honk-src
+          dir=$(ci/fetch-doona.sh)
+          echo "HONK_DOONA_DIR=$dir" >> "$GITHUB_ENV"
+          mkdir -p ../module/doona
+          cp -r "$dir"/LICENSE "$dir"/LICENSES "$dir"/NOTICE "$dir"/THIRD-PARTY-NOTICES.txt ../module/doona/ 2>/dev/null || true
+
+      - name: Build patched honk-core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd honk-src
+          T="$HONK_TARGET"
+          export ZIGCC_TARGET="aarch64-linux-musl"
+          L=$(printf '%s' "$T" | tr '-' '_')
+          U=$(printf '%s' "$T" | tr 'a-z-' 'A-Z_')
+          eval "export CC_${L}=\$PWD/ci/zigcc"
+          eval "export CXX_${L}=\$PWD/ci/zigcxx"
+          eval "export CARGO_TARGET_${U}_LINKER=\$PWD/ci/zigcc"
+          eval "export CARGO_TARGET_${U}_RUSTFLAGS='-C link-self-contained=no'"
+          export BINDGEN_EXTRA_CLANG_ARGS="$(ci/zig-bindgen-env "$ZIGCC_TARGET")"
+          cargo build --release -p honk-core --no-default-features \
+            --features clash-api,ebpf,rprx,native-ui --target "$T"
+          cp "target/${T}/release/honk-core" ../module/bin/honk-core
+          chmod 0755 ../module/bin/honk-core
+
+      - name: Package module
+        run: python3 scripts/package.py --binary module/bin/honk-core --require-binary
+
+      - name: Package standalone binary (online install path)
+        run: |
+          set -euo pipefail
+          tar -czf "dist/honk-core-${HONK_TAG}-${HONK_TARGET}.tar.gz" -C module/bin honk-core
+
+      - name: Add patched corresponding source (GPL)
+        run: |
+          set -euo pipefail
+          tar -czf "dist/honk-source-${HONK_TAG}-android.tar.gz" \
+            --exclude='honk-src/target' \
+            --exclude='honk-src/crates/honk-ebpf/target' \
+            honk-src
+          (cd honk-src && ci/fetch-doona.sh --source ../dist)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: honk4magisk
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
