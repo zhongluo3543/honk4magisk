@@ -36,8 +36,8 @@ TPROXY 路径，不依赖 NFQUEUE。
 
 ## 安装
 
-1. 使用 `dist/honk4magisk-v0.2.1.zip`（本仓库已由 WSL 6.6.87 构建，内置
-   已打补丁的 aarch64 `honk-core` 和 doona），或从 CI/Release 下载同名 zip。
+1. 使用 GitHub Actions `build-module` 的 artifact（`honk4magisk`）或 Release
+   里的 zip；zip 内置已打补丁的 aarch64 `honk-core` 和 doona。
    如果拿到的是 source-only zip，请把二进制放到
    `/data/adb/honk/bin/honk-core`（0755），或设置 `HONK_BIN_URL` 后执行
    `honk-ctl fetch-binary`。

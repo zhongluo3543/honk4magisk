@@ -23,9 +23,9 @@ See [README.zh.md](README.zh.md) for the full Chinese documentation.
 
 ## Install
 
-1. Use `dist/honk4magisk-v0.2.1.zip` (already built here from the patched
-   source, with the aarch64 binary and embedded doona) or the CI/release zip.
-   Flash it in KernelSU/Magisk/APatch, reboot.
+1. Use the `build-module` GitHub Actions artifact (`honk4magisk`) or a release
+   zip built from the patched source with the aarch64 binary and embedded
+   doona. Flash it in KernelSU/Magisk/APatch, reboot.
 2. `su -c 'honk-ctl start'`, then open `http://127.0.0.1:9527/ui/`.
 3. Add a node in doona. All configuration (node, group, DNS, route, native
    API) lives in the single `/data/adb/honk/config.dae`; there is no

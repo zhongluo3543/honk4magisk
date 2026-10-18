@@ -79,7 +79,7 @@ v0.2.0 把 `bpf_sk_fullsock(sk)->mark` 检查移到
 下一次要验证的是真实 App 流量、DNS、UDP 和 IPv6，而不只是加载。
 
 1. 如果重新构建：`./scripts/build-wsl.sh /mnt/d/...`（或运行 CI）。
-2. 刷入 `dist/honk4magisk-v0.2.1.zip`，重启，执行
+2. 刷入 GitHub Actions artifact / Release 里的 `honk4magisk-v0.2.1.zip`，重启，执行
    `su -c 'honk-ctl start'`。
 3. 回传 `su -c 'honk-ctl diag'` 生成的 `diag.txt`。
 
