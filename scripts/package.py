@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import sys
@@ -22,7 +23,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "module"
 VERSION = "0.0.0"
-SOURCE_TAG = "daeuniverse/honk@40b1fad4c1d9b70487c99e23ad32b7216f59d62e"
+SOURCE_TAG = os.environ.get("HONK_SOURCE_TAG", "daeuniverse/honk@v0.1.0-beta.7 (aarch64-unknown-linux-musl-stock-full)")
 
 
 def module_version() -> str:
@@ -135,7 +136,7 @@ def main() -> int:
         "version": version,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "honk_source": SOURCE_TAG,
-        "patches": "official daeuniverse/honk pin, Android writable lock path, Android kernel suffix parsing; cellular-only rmnet policy in module controller",
+        "patches": "official prebuilt Honk release binary; cellular-only rmnet policy in module controller",
         "binary_sha256": sha256(binary) if binary and binary.is_file() else None,
     }
     (stage / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
