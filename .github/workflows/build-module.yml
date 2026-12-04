@@ -127,6 +127,13 @@ jobs:
           set -euo pipefail
           dir=$(ci/fetch-doona.sh)
           echo "HONK_DOONA_DIR=$PWD/${dir#"$PWD"/}" >> "$GITHUB_ENV"
+          for edition in doona doona-lite; do
+            src="$PWD/${dir#"$PWD"/}"
+            [ "$edition" != "doona-lite" ] || src="${src}-lite"
+            dest="../module/THIRD_PARTY/$edition"
+            mkdir -p "$dest"
+            cp -R "$src"/LICENSE "$src"/LICENSES "$src"/NOTICE "$src"/THIRD-PARTY-NOTICES.txt "$dest/"
+          done
 
       - name: Build official latest-source core (static musl, stock allocator)
         working-directory: upstream
