@@ -23,7 +23,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "module"
 VERSION = "0.0.0"
-SOURCE_TAG = os.environ.get("HONK_SOURCE_TAG", "daeuniverse/honk@v0.1.0-beta.7 (aarch64-unknown-linux-musl-stock-full)")
+SOURCE_TAG = os.environ.get("HONK_SOURCE_TAG", "daeuniverse/honk@40b1fad4c1d9b70487c99e23ad32b7216f59d62e (aarch64-unknown-linux-musl, stock-full, source build)")
 
 
 def module_version() -> str:
@@ -136,7 +136,7 @@ def main() -> int:
         "version": version,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "honk_source": SOURCE_TAG,
-        "patches": "official prebuilt Honk release binary; cellular-only rmnet policy in module controller",
+        "patches": "no Honk core source patch; Android cellular-only policy and conservative QUIC GSO setting in module controller",
         "binary_sha256": sha256(binary) if binary and binary.is_file() else None,
     }
     (stage / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
