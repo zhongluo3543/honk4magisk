@@ -1,68 +1,43 @@
-# Source, patches, and GPL compliance
+# Source, build provenance, and GPL compliance
 
-`honk4magisk` is a packaging and Android adaptation project. The proxy engine
-is **honk**, licensed **GPL-3.0-only**:
+`honk4magisk` packages the upstream **daeuniverse/honk** proxy engine and adapts its runtime policy for Android.
 
-- Upstream project: https://github.com/daeuniverse/honk
-- Build source used here: **Glassyiris/honk**, branch `feat/native-api`
-- Pinned tag: `debug.2026.10.15.native-api.1`
-- Pinned source archive:
-  `https://github.com/Glassyiris/honk/archive/refs/tags/debug.2026.10.15.native-api.1.tar.gz`
-- The tag embeds **doona** `0.1.0-beta.20`, also GPL-3.0-only:
-  https://github.com/Zakkaus/doona
+## Exact upstream source
 
-The pinned upstream tag is not a plain daeuniverse/honk release: it adds the
-native API and embedded doona that the dashboard needs. The module's CI
-downloads that exact tag and applies the patches in
-[`scripts/patch-honk.py`](scripts/patch-honk.py):
+- Repository: https://github.com/daeuniverse/honk
+- Source ref used by the current Android build: `40b1fad4c1d9b70487c99e23ad32b7216f59d62e`
+- This is the upstream `main` HEAD reviewed on 2026-12-04, after `v0.1.0-beta.7`.
+- Embedded dashboard: upstream-pinned **doona 0.1.0-rc.7**.
+- License: GPL-3.0-only.
 
-1. Allow kernels >= 6.6.0 when `HONK_ALLOW_LEGACY_KERNEL` is set, while
-   keeping the upstream 6.12 default.
-2. Move the singleton lock from `/run/honk-core.lock` to
-   `/data/adb/honk/run/honk-core.lock`, because Android remounts `/` read-only
-   and has no writable `/run`.
-3. Make the cgroup cookie→PID programs optional through
-   `HONK_SKIP_CGROUP`, because Android's netd owns the shared cgroup2 hooks.
-   This disables `pname(...)` routing only.
-4. Downgrade a refused `net.ipv4.ip_forward` sysctl write from fatal to a
-   warning so a vendor SELinux policy cannot abort startup.
-5. Shrink the eBPF datapath stack frames for Linux 6.6
-   ([`scripts/patch-ebpf-stack.py`](scripts/patch-ebpf-stack.py)): 6.6 rounds
-   every subprogram frame up to 32 bytes, while 6.12 rounds a JIT program to
-   16. The stock object rejects with `combined stack size of 3 calls is 544`.
-   The patch moves the conntrack `ConnState` to a per-CPU scratch map and
-   inlines the LAN ingress helper into its TC entry.
-6. Bypass honk's own control-plane sockets in the WAN egress program by
-   checking `bpf_sk_fullsock(sk)->mark`, not only `skb->mark`. On Android the
-   kernel does not always mirror `SO_MARK` into `skb->mark` for locally
-   generated TCP/UDP, so the daemon's own direct/DNS/proxy dials were
-   redirected back into its TPROXY listener. The check must live in
-   `do_tproxy_wan_egress` before TCP/UDP dispatch; putting it only in the
-   (unused) `is_control_plane` helper left proxy sockets looping. This was
-   the cause of the 22k-connection infinite redirect across all nodes.
-7. Fall back to the bundled `webpki-root-certs` database when
-   `rustls-platform-verifier` finds no platform CA store. This is required on
-   Android because the shipped binary is `aarch64-unknown-linux-musl`, so the
-   verifier looks for Linux CA paths and aborts startup with `No CA
-   certificates were loaded from the system` before eBPF is loaded. The
-   module also builds an Android CA bundle and exports `SSL_CERT_FILE`.
-8. Parse the patch component of Android's `6.6.118-android15-8-...` kernel
-   release with leading digits only. The stock parser failed on the suffix and
-   reported `6.6.0`, which disabled the backported `bpf_redirect_peer` path.
-   With the fix the engine logs `Kernel 6.6.118 supports ... enabling`.
+The Android build compiles the exact upstream source revision. It does not substitute the older `v0.1.0-beta.7` release binary and does not apply private patches to Honk's core.
 
-The build uses:
+## Build method
 
-```text
---no-default-features
---features clash-api,ebpf,rprx,native-ui
-```
+The GitHub Actions workflow follows the upstream release build path:
 
-The release artifact includes `honk-core` and a patched source archive. If you
-redistribute the module zip, publish the corresponding patched source
-(`honk-source-<tag>-android.tar.gz`) and this file with it.
+1. Build the target-independent eBPF object with the upstream-pinned nightly Rust toolchain and bpf-linker; verify its BTF section.
+2. Build the ARM64 static musl core on a native ARM64 runner using upstream `ci/build-musl.sh` and its Alpine 3.24 builder.
+3. Use the upstream full feature set: `ebpf,rprx,clash-api,native-ui`, with the stock system allocator. This includes Clash API, native API, embedded doona UI, and proxy protocol support.
+4. Fetch the exact pinned doona release and validate its upstream checksums.
+5. Package the resulting `aarch64-unknown-linux-musl` `honk-core` with the Magisk/KernelSU module and include the exact Honk and doona source archives.
 
-Upstream source is not vendored in this repository. The build helper clones
-the pinned tag into a temporary work tree, applies the patches above, and
-packages only the resulting `honk-core` plus the module files. The linked
-upstream repositories are references, not local source folders.
+The workflow records the resolved upstream commit and core SHA-256 in `build-info.json`. The source archives accompany the module artifact for GPL compliance.
+
+## Android-side adaptations
+
+No forked Honk core source patches are currently applied. Android-specific behavior lives in the module:
+
+- Only start the transparent datapath when Android's effective default route resolves to `rmnet_dataN`; Wi-Fi and other interfaces stay direct.
+- Poll and debounce mobile interface changes, then restart the datapath against the new cellular interface.
+- Keep `nfqueue_enable: false` for Android GKI configurations without nftables.
+- Preserve the Android socket mark `0x200000` so netd's low 16-bit network ID is not overwritten.
+- Build and export an Android CA bundle for static musl subscription downloads.
+- Leave Android Private DNS untouched (`HONK_MANAGE_PRIVATE_DNS=0`).
+- Disable QUIC UDP GSO by default on Android (`HONK_QUIC_GSO=0`) until the device's cellular driver path is verified; this can be enabled explicitly after testing.
+
+The upstream eBPF backend requires Linux 6.12+ and attaches its socket-identity cgroup programs. KernelSU/Magisk permissions, SELinux, cgroup attach compatibility, TCX/eBPF verifier behavior, IPv4/IPv6 and UDP must still be verified on the target phone.
+
+## Reproducibility
+
+The default workflow ref is the exact upstream commit above. A manual workflow dispatch may select another commit or ref; the workflow resolves it to a commit SHA and stores that SHA in the build metadata and source archive name.
