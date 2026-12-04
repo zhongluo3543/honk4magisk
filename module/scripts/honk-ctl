@@ -54,6 +54,12 @@ start_engine_inner() {
         restore_selinux
         return 2
     fi
+    active_wan=$(default_iface)
+    if ! is_cellular_iface "$active_wan"; then
+        log INFO "cellular-only policy: active interface '${active_wan:-none}' is not rmnet_data; Wi-Fi/other networks remain direct"
+        restore_selinux
+        return 2
+    fi
     if ! update_wan_config; then
         restore_selinux
         return 1
@@ -171,183 +177,6 @@ rollback_engine() {
 }
 
 unwatch_engine() {
-    if [ -f "$HONK_WATCH_PID" ]; then
-        pid=$(cat "$HONK_WATCH_PID" 2>/dev/null)
-        if pid_is_alive "$pid" && proc_cmdline "$pid" | grep -q 'honk-ctl'; then
-            kill -TERM "$pid" 2>/dev/null
-            log INFO "stopped watcher (PID $pid)"
-        fi
-        rm -f "$HONK_WATCH_PID"
-    fi
-}
-
-stop_engine() {
-    source_conf
-    quiet=${1:-}
-    if [ "${HONK_FROM_WATCH:-0}" != "1" ]; then
-        # Manual stop wins over the watcher. Set the flag before killing
-        # watchers so a concurrent watcher tick cannot restart the engine;
-        # kill every watcher, not just the one in watch.pid.
-        ensure_dirs >/dev/null 2>&1 || true
-        printf 'manual\n' > "$HONK_RUN/stopped"
-        unwatch_engine
-        kill_all_matching "$HONK_DIR/scripts/honk-ctl watch"
-    fi
-    if is_running; then
-        pid=$(read_pid)
-        log INFO "stopping honk-core (PID $pid)"
-        kill_quietly "$pid"
-        [ -z "$quiet" ] && log INFO "honk-core stopped"
-    else
-        [ -z "$quiet" ] && log INFO "honk-core is not running"
-    fi
-    # Recover orphan engines whose PID file was lost, and duplicate instances
-    # started before the lock existed.
-    kill_all_matching "$HONK_BIN"
-    i=0
-    while matching_alive "$HONK_BIN" && [ "$i" -lt 30 ]; do
-        sleep 0.5 2>/dev/null || sleep 1
-        i=$((i + 1))
-    done
-    if matching_alive "$HONK_BIN"; then
-        log WARN "honk-core did not exit in 15s; sending SIGKILL"
-        kill_all_matching "$HONK_BIN" KILL
-        sleep 1
-    fi
-    rm -f "$HONK_PID"
-    cleanup_datapath
-    restore_private_dns
-    restore_selinux
-    umount_bpf
-    return 0
-}
-
-reload_engine() {
-    source_conf
-    if ! is_running; then
-        log ERROR "honk-core is not running"
-        return 1
-    fi
-    current_wan=$(default_iface)
-    active_wan=$(cat "$HONK_RUN/wan" 2>/dev/null)
-    if [ "$HONK_WAN_AUTO" = "1" ] && [ -n "$current_wan" ] \
-        && [ -n "$active_wan" ] && [ "$current_wan" != "$active_wan" ]; then
-        log INFO "default interface changed $active_wan -> $current_wan; restarting instead of SIGHUP"
-        HONK_FROM_WATCH=1
-        stop_engine quiet
-        start_engine
-        return $?
-    fi
-    if ! update_wan_config; then
-        log ERROR "refusing to reload with an inconsistent wan_interface"
-        return 1
-    fi
-    pid=$(read_pid)
-    if kill -HUP "$pid" 2>/dev/null; then
-        log INFO "sent SIGHUP to $pid; check $HONK_LOG for applied/rejected"
-        return 0
-    fi
-    log ERROR "failed to signal $pid"
-    return 1
-}
-
-status_engine() {
-    source_conf
-    printf 'honk4magisk\n'
-    printf '  module:      %s\n' "$MODDIR"
-    [ -f "$MODDIR/disable" ] && printf '  module state: disabled (disable file present)\n'
-    printf '  kernel:      %s\n' "$(uname -r 2>/dev/null)"
-    printf '  binary:      %s\n' "$HONK_BIN"
-    if [ -x "$HONK_BIN" ]; then
-        printf '  version:     %s\n' "$("$HONK_BIN" --version 2>/dev/null | head -n 1)"
-    fi
-    if is_running; then
-        printf '  running:     yes (PID %s)\n' "$(read_pid)"
-    else
-        printf '  running:     no\n'
-    fi
-    printf '  doona:       %s\n' "$(api_url)"
-    iface=$(default_iface)
-    printf '  wan:         %s\n' "${iface:-none}"
-    if detect_vpn; then
-        printf '  vpn:         detected\n'
-    else
-        printf '  vpn:         none\n'
-    fi
-    printf '  private dns: %s\n' "$(settings get global private_dns_mode 2>/dev/null)"
-    printf '  selinux:     %s\n' "$(getenforce 2>/dev/null)"
-    printf '  logs:        %s\n' "$HONK_LOG"
-    printf '  service log: %s\n' "$HONK_SERVICE_LOG"
-}
-
-diag_shell() {
-    title=$1
-    cmd=$2
-    {
-        printf '\n===== %s =====\n' "$title"
-        sh -c "$cmd" 2>&1 | head -n 250
-    } >> "$HONK_DIAG"
-}
-
-diag_engine() {
-    source_conf
-    diag_iface=$(default_iface)
-    mkdir -p "$HONK_RUN"
-    : > "$HONK_DIAG"
-    {
-        printf 'honk4magisk diagnostics\n'
-        printf 'generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
-        printf 'script: %s\n' "$0"
-        printf 'module: %s\n' "$MODDIR"
-    } >> "$HONK_DIAG"
-
-    diag_shell "uname" "uname -a; cat /proc/version"
-    diag_shell "android props" "getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.device; getprop ro.product.model"
-    diag_shell "selinux" "getenforce; id"
-    diag_shell "kernel cfg" "if [ -r /proc/config.gz ]; then zcat /proc/config.gz | grep -E 'CONFIG_(BPF|DEBUG_INFO_BTF|NET_CLS|NET_SCH|VETH|NET_NS|NF_TABLES|NFT_|NETFILTER_NETLINK)'; else echo '/proc/config.gz unavailable'; fi"
-    diag_shell "btf" "ls -l /sys/kernel/btf/vmlinux 2>&1; ls /sys/kernel/btf 2>&1 | head"
-    diag_shell "mounts" "grep -E ' (bpf|cgroup2?|debugfs) ' /proc/mounts; mountpoint /sys/fs/bpf 2>&1"
-    diag_shell "links" "ip -o link 2>&1"
-    diag_shell "routes v4" "ip -4 route 2>&1; cat /proc/net/route 2>&1"
-    diag_shell "routes v6" "ip -6 route 2>&1"
-    diag_shell "rules" "ip rule 2>&1"
-    diag_shell "sysctls" "cat /proc/sys/net/ipv4/ip_forward 2>&1; cat /proc/sys/net/ipv6/conf/all/forwarding 2>&1; cat /proc/sys/net/ipv4/conf/all/rp_filter 2>&1"
-    diag_shell "mark routes" "ip route get 223.5.5.5 mark 0x200000 2>&1; ip route get 223.5.5.5 2>&1; ip -6 route get 2001:4860:4860::8888 mark 0x200000 2>&1"
-    diag_shell "qdisc" "iface='$diag_iface'; echo \"iface=\$iface\"; [ -n \"\$iface\" ] && tc qdisc show dev \"\$iface\" 2>&1; [ -n \"\$iface\" ] && tc filter show dev \"\$iface\" egress 2>&1 | head -n 80"
-    diag_shell "iptables nat" "iptables -t nat -S 2>&1 | head -n 200; ip6tables -t nat -S 2>&1 | head -n 100"
-    diag_shell "iptables filter" "iptables -t filter -S 2>&1 | head -n 200; ip6tables -t filter -S 2>&1 | head -n 100"
-    diag_shell "honk dirs" "ls -la /data/adb/honk 2>&1; ls -la /data/adb/honk/run 2>&1; ls -la /data/adb/honk/bpf 2>&1; ls -la /sys/fs/bpf/honk4magisk 2>&1"
-    diag_shell "ca bundle" "ls -l $HONK_CA_BUNDLE 2>&1; grep -c 'BEGIN CERTIFICATE' $HONK_CA_BUNDLE 2>&1; ls -d /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts 2>&1"
-    diag_shell "honk process" "ps -A 2>&1 | grep -E 'honk|PID' | head -n 30; cat /data/adb/honk/run/honk.pid 2>&1"
-    diag_shell "honk version" "$HONK_BIN --version 2>&1"
-    diag_shell "honk log" "tail -n 250 $HONK_LOG 2>&1"
-    diag_shell "service log" "tail -n 150 $HONK_SERVICE_LOG 2>&1"
-    diag_shell "private dns" "settings get global private_dns_mode 2>&1; settings get global private_dns_specifier 2>&1"
-    diag_shell "api" "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 http://127.0.0.1:$HONK_API_PORT/api; elif command -v wget >/dev/null 2>&1; then wget -q -T 3 -O - http://127.0.0.1:$HONK_API_PORT/api; else echo 'no curl/wget'; fi"
-    diag_shell "dmesg" "dmesg 2>&1 | tail -n 120"
-    diag_shell "logcat" "logcat -d -t 300 2>&1 | grep -iE 'honk|bpf|avc: denied' | tail -n 120"
-
-    printf '\ndiagnostics written to %s\n' "$HONK_DIAG"
-    head -n 30 "$HONK_DIAG"
-}
-
-start_watcher() {
-    # A watcher's start_engine must never spawn another watcher.
-    [ "${HONK_WATCH_LOOP:-0}" = "1" ] && return 0
-    if [ -f "$HONK_WATCH_PID" ]; then
-        old=$(cat "$HONK_WATCH_PID" 2>/dev/null)
-        if pid_is_alive "$old" && proc_cmdline "$old" | grep -q 'honk-ctl'; then
-            return 0
-        fi
-    fi
-    if have nohup; then
-        nohup "$SCRIPT_DIR/honk-ctl" watch >> "$HONK_RUN/watch.log" 2>&1 &
-    else
-        "$SCRIPT_DIR/honk-ctl" watch >> "$HONK_RUN/watch.log" 2>&1 &
-    fi
-}
-
-watch_engine() {
     source_conf
     lock="$HONK_RUN/watch.lock"
     if ! mkdir "$lock" 2>/dev/null; then
@@ -373,10 +202,10 @@ watch_engine() {
     trap 'rm -f "$HONK_WATCH_PID"; rm -rf "$HONK_RUN/watch.lock"; exit 0' TERM INT
     failures=0
     export HONK_WATCH_LOOP=1
-    last_iface=$(default_iface)
+    last_iface=$(cat "$HONK_RUN/wan" 2>/dev/null)
     candidate_iface=""
     candidate_count=0
-    log INFO "watcher started (PID $$, wan=${last_iface:-none})"
+    log INFO "cellular-only watcher started (PID $$, active WAN=${last_iface:-none})"
     while :; do
         if [ ! -d "$MODDIR" ] || [ -f "$MODDIR/disable" ]; then
             log INFO "module removed/disabled; stopping"
@@ -393,35 +222,57 @@ watch_engine() {
                 log INFO "VPN detected; pausing honk"
                 HONK_FROM_WATCH=1
                 stop_engine quiet
-                printf 'vpn\n' > "$HONK_RUN/paused"
             fi
-            sleep 10
+            printf 'vpn\n' > "$HONK_RUN/paused"
+            candidate_iface=""
+            candidate_count=0
+            sleep 1
             continue
         fi
+
         current_iface=$(default_iface)
-        # Android mobile data exposes several rmnet_dataN interfaces in quick
-        # succession; require the new default to stay stable for 6 ticks
-        # (60 s) before restarting the datapath.
-        if [ "$current_iface" = "$last_iface" ]; then
+        if ! is_cellular_iface "$current_iface"; then
+            # Stop immediately when Wi-Fi or any non-cellular network becomes
+            # the active Android default. No packet on wlan0 is intercepted.
+            if is_running; then
+                log INFO "non-cellular default '${current_iface:-none}' detected; stopping Honk, Wi-Fi remains direct"
+                HONK_FROM_WATCH=1
+                stop_engine quiet
+            fi
+            last_iface=""
             candidate_iface=""
             candidate_count=0
-        elif [ "$current_iface" = "$candidate_iface" ]; then
-            candidate_count=$((candidate_count + 1))
-        else
-            candidate_iface=$current_iface
-            candidate_count=1
+            [ -f "$HONK_RUN/paused" ] || printf 'wifi-or-noncellular\n' > "$HONK_RUN/paused"
+            sleep 1
+            continue
         fi
-        if [ "$HONK_WAN_AUTO" = "1" ] && [ -n "$current_iface" ] \
-            && [ "$candidate_count" -ge 6 ]; then
-            log INFO "default interface stable at $current_iface (was ${last_iface:-none}); restarting honk"
-            last_iface=$current_iface
-            candidate_iface=""
-            candidate_count=0
+
+        if [ "$current_iface" != "$last_iface" ]; then
+            if [ "$current_iface" = "$candidate_iface" ]; then
+                candidate_count=$((candidate_count + 1))
+            else
+                candidate_iface=$current_iface
+                candidate_count=1
+            fi
+            # Two consecutive one-second observations avoid reacting to
+            # transient rmnet_dataN interfaces during modem handover.
+            if [ "$candidate_count" -lt 2 ]; then
+                sleep 1
+                continue
+            fi
+            log INFO "cellular WAN stable: $current_iface (previous ${last_iface:-none})"
             if is_running; then
                 HONK_FROM_WATCH=1
                 stop_engine quiet
             fi
+            last_iface=$current_iface
+            candidate_iface=""
+            candidate_count=0
+        else
+            candidate_iface=""
+            candidate_count=0
         fi
+
         if ! is_running; then
             rm -f "$HONK_RUN/paused"
             if start_engine; then
@@ -429,15 +280,16 @@ watch_engine() {
             else
                 failures=$((failures + 1))
                 if [ "$failures" -ge 3 ]; then
-                    log ERROR "three consecutive starts failed; stopping the watcher to avoid a restart storm"
-                    printf 'failure-limit\n' > "$HONK_RUN/stopped"
-                    break
+                    log ERROR "three consecutive cellular starts failed; watcher idles and will retry after network/interface change"
+                    failures=0
+                    sleep 10
+                    continue
                 fi
-                [ "$failures" -gt 1 ] && sleep 30 || sleep 10
+                sleep 2
                 continue
             fi
         fi
-        sleep 10
+        sleep 1
     done
     rm -f "$HONK_WATCH_PID"
     rm -rf "$HONK_RUN/watch.lock"
