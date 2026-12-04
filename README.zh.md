@@ -27,7 +27,7 @@ KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)
 | Android | 17（目标设备），KernelSU / Magisk / APatch |
 | 内核 | Linux 6.12+（本设备 6.12.69） |
 | 内核选项 | `CONFIG_BPF_SYSCALL`、`CONFIG_NET_CLS_BPF`、`CONFIG_NET_SCH_INGRESS`、`CONFIG_NET_CLS_ACT`、`CONFIG_VETH`、`CONFIG_DEBUG_INFO_BTF`、`CONFIG_NET_NS` |
-| SELinux | KernelSU 的 `su` 域需允许 bpf/tc/netns/mount；多数内核为 permissive |
+| SELinux | KernelSU 的 `su` 域需允许 bpf/tc/netns/mount；本设备保持 SELinux Enforcing，必须检查 su 域权限 |
 | 网络 | 需要 IPv4 默认路由（IPv6-only 网络需显式设置 `wan_interface`） |
 
 GKI 不启用 nftables，因此模块固定 `nfqueue_enable: false`；WAN 本地流量走
@@ -77,7 +77,7 @@ v0.2.0 起不再使用 `config.d/`：node、group、dns、route、api 全部在
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
 | `HONK_ALLOW_LEGACY_KERNEL` | `0` | 使用上游 Linux 6.12 最低版本要求 |
-| `HONK_SKIP_CGROUP` | `1` | 跳过 cgroup cookie 采集，避免与 netd 冲突；`pname()` 不可用 |
+| `HONK_SKIP_CGROUP` | `0` | 保留官方 cgroup socket identity 功能；真机需验证 KernelSU attach 权限 |
 | `HONK_MANAGE_PRIVATE_DNS` | `0` | 不触碰 Android Private DNS |
 | `HONK_SET_PERMISSIVE` | `0` | 最后手段：运行时 `setenforce 0`，停止时恢复；优先修 su 域策略 |
 | `HONK_PAUSE_ON_VPN` | `1` | 检测到 VPN 默认路由时暂停 |
@@ -113,8 +113,7 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 
 ## 限制
 
-- **6.6 是实验性的**：上游把 6.12 作为编译路由基线；本模块依赖 6.6.118
-  的 map-in-map RCU/延迟释放回移。若 eBPF 校验失败或出现异常，请停止并回传日志。
+- **Android 17 首次验证**：本设备满足上游 Linux 6.12 基线，但 eBPF verifier、TCX attach、cgroup hooks 和 SELinux 权限仍须通过真机日志确认；失败时先停止模块并收集 `honk-ctl diag`。
 - **cgroup 跳过**：`pname(...)` 不可用；控制面仍靠 socket mark 识别。
 - **NFQUEUE 关闭**：Android 无 nftables；ambiguous LAN UDP 不在 v1 范围。
 - **热点/共享未代理**：只代理手机自身；需要 LAN hooks 是后续工作。
@@ -172,7 +171,7 @@ Actions -> build-module -> Run workflow
 [`scripts/patch-honk.py`](scripts/patch-honk.py) 中必要的 Android 运行目录和内核版本解析补丁，构建 aarch64
 musl `honk-core`，打包 KernelSU 模块 ZIP 和对应源码。
 
-Linux/WSL 本地构建（已在 6.6.87 上验证真实 eBPF 加载）：
+Linux/WSL 本地构建（主机测试不能替代 PLZ110 真机验证）：
 
 ```sh
 ./scripts/build-wsl.sh /mnt/d/code/honk4magisk
@@ -184,10 +183,7 @@ Linux/WSL 本地构建（已在 6.6.87 上验证真实 eBPF 加载）：
 python3 scripts/package.py --binary /path/to/honk-core
 ```
 
-> 6.6 的 eBPF 栈问题：6.6 verifier 把每个子程序帧向上取整到 32 字节，
-> 6.12 对 JIT 程序取整到 16；原版对象在 6.6 上会报
-> `combined stack size of 3 calls is 544`。补丁把 `ConnState` 移到 per-CPU
-> scratch，并内联 LAN ingress 辅助函数。详细见 [ANDROID.md](docs/ANDROID.md)。
+
 
 本地验证脚本（root）：
 
