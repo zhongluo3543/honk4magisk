@@ -81,7 +81,6 @@ v0.2.0 起不再使用 `config.d/`：node、group、dns、route、api 全部在
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
 | `HONK_ALLOW_LEGACY_KERNEL` | `0` | 使用上游 Linux 6.12 最低版本要求 |
-| `HONK_SKIP_CGROUP` | `0` | 保留官方 cgroup socket identity 功能；真机需验证 KernelSU attach 权限 |
 | `HONK_MANAGE_PRIVATE_DNS` | `0` | 不触碰 Android Private DNS |
 | `HONK_QUIC_GSO` | `0` | Android 默认关闭 QUIC UDP GSO，先保证蜂窝驱动兼容；验证后可改为 1 |
 | `HONK_SET_PERMISSIVE` | `0` | 最后手段：运行时 `setenforce 0`，停止时恢复；优先修 su 域策略 |
