@@ -32,7 +32,7 @@ jobs:
       - name: Install packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl jq python3
+          sudo apt-get install -y curl jq python3 binutils
 
       - name: Download official prebuilt Honk core
         env:
@@ -58,7 +58,8 @@ jobs:
             exit 1
           fi
           install -m 0755 "$CORE" module/bin/honk-core
-          module/bin/honk-core --version
+          readelf -h module/bin/honk-core | grep -q 'Machine:.*AArch64'
+          echo 'Verified official AArch64 honk-core binary (not executed on x86 runner).'
           echo "HONK_VERSION=$HONK_VERSION" >> "$GITHUB_ENV"
           echo "HONK_SOURCE_TAG=daeuniverse/honk@${HONK_VERSION} (${HONK_TARGET}-${HONK_ALLOCATOR})" >> "$GITHUB_ENV"
           echo "HONK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
