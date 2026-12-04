@@ -4,18 +4,17 @@
 KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)，
 控制面板是 [doona](https://github.com/Zakkaus/doona)。
 
-> **状态：实验性。** 当前目标设备是 Android 15、内核 `6.6.118-android15-...-4k`
-> 的 arm64 手机。上游 honk 要求 Linux 6.12+；本项目通过补丁把编译路由降到
-> 6.6，并跳过 Android 上会与 netd 冲突的 cgroup 采集。**不保证所有 6.6 设备
-> 都能工作**，第一个版本需要真机日志迭代。
+> **设备目标：** OnePlus PLZ110、Android 17、arm64、Linux 6.12.69、KernelSU。
+> 构建基于官方 `daeuniverse/honk` 固定提交；不降低上游 6.12 内核门槛。
+> 真机 eBPF attach、SELinux 和 cgroup hook 仍需设备日志验证。
 
 ## 功能
 
-- **WAN-only 全流量**：拦截手机自身发起的 TCP/UDP（不做热点/共享客户端的 LAN 转发）。
+- **仅蜂窝数据**：仅当 Android 当前默认出口为 `rmnet_dataN` 时启动代理；`wlan0` 和其他网络直连。切换到 Wi-Fi 立即停止数据面，切回蜂窝后自动恢复。
 - **eBPF 数据面**：TC redirect + `dae0`/`daens` + `sk_lookup`/TPROXY，不依赖
   iptables TPROXY 规则。
 - **doona 控制面板**：honk 内置 doona，浏览器打开 `http://127.0.0.1:9527/ui/`。
-- **DNS 接管**：透明拦截 53/TCP+UDP；运行时关闭 Private DNS，停止时恢复。
+- **DNS 接管**：透明拦截 53/TCP+UDP；不修改 Android Private DNS，保持用户设置。
 - **IPv4 + IPv6**：同一 WAN 接口上的 IPv6 流量一并代理。
 - **VPN 共存**：检测到 tun/ppp/wg 默认路由时自动暂停，VPN 关闭后恢复。
 - **诊断**：`honk-ctl diag` 一键收集内核、BPF、cgroup、路由、iptables、日志。
@@ -25,8 +24,8 @@ KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)
 | 项目 | 要求 |
 | :--- | :--- |
 | 架构 | arm64（aarch64），4 KiB 页 |
-| Android | 15/16，KernelSU / Magisk / APatch |
-| 内核 | 6.6.118+（实验，需 `HONK_ALLOW_LEGACY_KERNEL=1`）或 6.12+（上游基线） |
+| Android | 17（目标设备），KernelSU / Magisk / APatch |
+| 内核 | Linux 6.12+（本设备 6.12.69） |
 | 内核选项 | `CONFIG_BPF_SYSCALL`、`CONFIG_NET_CLS_BPF`、`CONFIG_NET_SCH_INGRESS`、`CONFIG_NET_CLS_ACT`、`CONFIG_VETH`、`CONFIG_DEBUG_INFO_BTF`、`CONFIG_NET_NS` |
 | SELinux | KernelSU 的 `su` 域需允许 bpf/tc/netns/mount；多数内核为 permissive |
 | 网络 | 需要 IPv4 默认路由（IPv6-only 网络需显式设置 `wan_interface`） |
@@ -77,9 +76,9 @@ v0.2.0 起不再使用 `config.d/`：node、group、dns、route、api 全部在
 
 | 变量 | 默认 | 说明 |
 | :--- | :--- | :--- |
-| `HONK_ALLOW_LEGACY_KERNEL` | `1` | 允许 6.6+；设为 0 恢复上游 6.12 检查 |
+| `HONK_ALLOW_LEGACY_KERNEL` | `0` | 使用上游 Linux 6.12 最低版本要求 |
 | `HONK_SKIP_CGROUP` | `1` | 跳过 cgroup cookie 采集，避免与 netd 冲突；`pname()` 不可用 |
-| `HONK_MANAGE_PRIVATE_DNS` | `1` | 运行时关闭 Private DNS，停止时恢复 |
+| `HONK_MANAGE_PRIVATE_DNS` | `0` | 不触碰 Android Private DNS |
 | `HONK_SET_PERMISSIVE` | `0` | 最后手段：运行时 `setenforce 0`，停止时恢复；优先修 su 域策略 |
 | `HONK_PAUSE_ON_VPN` | `1` | 检测到 VPN 默认路由时暂停 |
 | `HONK_SELF_TEST` | `0` | 启动后 HTTP 自检；包内无预置节点，默认关闭以便先打开 doona；加节点后可改 1 |
@@ -169,10 +168,9 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 Actions -> build-module -> Run workflow
 ```
 
-它会下载 `Glassyiris/honk` 的 `debug.2026.10.15.native-api.1`，应用
-[`scripts/patch-honk.py`](scripts/patch-honk.py) 和
-[`scripts/patch-ebpf-stack.py`](scripts/patch-ebpf-stack.py)，构建 aarch64
-musl-stock `honk-core`，打包模块 zip 和对应源码。
+它会从官方 `daeuniverse/honk` 获取指定提交（默认固定到已核验的最新提交），应用
+[`scripts/patch-honk.py`](scripts/patch-honk.py) 中必要的 Android 运行目录和内核版本解析补丁，构建 aarch64
+musl `honk-core`，打包 KernelSU 模块 ZIP 和对应源码。
 
 Linux/WSL 本地构建（已在 6.6.87 上验证真实 eBPF 加载）：
 
