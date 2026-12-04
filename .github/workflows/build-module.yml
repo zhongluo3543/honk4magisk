@@ -3,17 +3,16 @@ name: build-module
 on:
   workflow_dispatch:
     inputs:
-      honk_ref:
-        description: Official daeuniverse/honk commit, branch or tag
+      honk_version:
+        description: Official daeuniverse/honk release tag (for example v0.1.0-beta.7)
         required: true
-        default: 40b1fad4c1d9b70487c99e23ad32b7216f59d62e
+        default: v0.1.0-beta.7
         type: string
   push:
     branches: [main]
     paths:
       - '.github/workflows/build-module.yml'
       - 'module/**'
-      - 'scripts/patch-honk.py'
       - 'scripts/package.py'
 
 permissions:
@@ -21,126 +20,63 @@ permissions:
 
 env:
   HONK_TARGET: aarch64-unknown-linux-musl
+  HONK_ALLOCATOR: stock-full
 
 jobs:
   build:
-    env:
-      HONK_REF: ${{ inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            clang llvm libbpf-dev pkg-config cmake libclang-dev zstd curl zip
+          sudo apt-get install -y curl jq python3
 
-      - name: Fetch latest official Honk source (pinned commit)
+      - name: Download official prebuilt Honk core
+        env:
+          HONK_VERSION: ${{ inputs.honk_version || 'v0.1.0-beta.7' }}
         run: |
           set -euo pipefail
-          mkdir -p honk-src
-          curl -fsSL --retry 3 -o /tmp/honk.tar.gz \
-            "https://github.com/daeuniverse/honk/archive/${HONK_REF}.tar.gz"
-          tar -xzf /tmp/honk.tar.gz -C honk-src --strip-components=1
+          ARCHIVE="honk-core-${HONK_VERSION}-${HONK_TARGET}-${HONK_ALLOCATOR}.tar.gz"
+          RELEASE_JSON="$(curl -fsSL --retry 3 "https://api.github.com/repos/daeuniverse/honk/releases/tags/${HONK_VERSION}")"
+          ASSET_DIGEST="$(printf '%s' "$RELEASE_JSON" | jq -r --arg name "$ARCHIVE" '.assets[] | select(.name == $name) | .digest' | head -n 1)"
+          if [[ ! "$ASSET_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Official release asset or SHA-256 digest not found: $ARCHIVE"
+            exit 1
+          fi
+          curl -fL --retry 3 --connect-timeout 30 \
+            -o "/tmp/$ARCHIVE" \
+            "https://github.com/daeuniverse/honk/releases/download/${HONK_VERSION}/$ARCHIVE"
+          echo "${ASSET_DIGEST#sha256:}  /tmp/$ARCHIVE" | sha256sum -c -
+          mkdir -p /tmp/honk-core-unpack module/bin dist
+          tar -xzf "/tmp/$ARCHIVE" -C /tmp/honk-core-unpack
+          CORE="$(find /tmp/honk-core-unpack -type f -name honk-core -print -quit)"
+          if [ -z "$CORE" ]; then
+            echo "::error::honk-core executable not found in official archive"
+            exit 1
+          fi
+          install -m 0755 "$CORE" module/bin/honk-core
+          module/bin/honk-core --version
+          echo "HONK_VERSION=$HONK_VERSION" >> "$GITHUB_ENV"
+          echo "HONK_SOURCE_TAG=daeuniverse/honk@${HONK_VERSION} (${HONK_TARGET}-${HONK_ALLOCATOR})" >> "$GITHUB_ENV"
+          echo "HONK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
-      - name: Apply Android 17 / Linux 6.12 compatibility patches
-        run: python3 scripts/patch-honk.py --src honk-src
-
-      - name: Read pinned Rust toolchains
-        id: tc
-        run: |
-          echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-          echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Install pinned Rust stable + target
-        run: |
-          set -euo pipefail
-          rustup toolchain install "${{ steps.tc.outputs.stable }}" \
-            --profile minimal --component rustfmt --component clippy \
-            --target "${HONK_TARGET}"
-          rustup run "${{ steps.tc.outputs.stable }}" rustc --version
-
-      - name: Install pinned Rust nightly for eBPF
-        run: |
-          set -euo pipefail
-          rustup toolchain install "${{ steps.tc.outputs.ebpf }}" \
-            --profile minimal --component rust-src --component llvm-tools
-          rustup run "${{ steps.tc.outputs.ebpf }}" rustc --version
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            honk-src -> target
-            honk-src/crates/honk-ebpf -> target
-
-      - name: Install pinned bpf-linker
-        run: |
-          set -euo pipefail
-          source honk-src/.github/ci/pins.env
-          curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
-            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
-          echo "${BPF_LINKER_SHA256}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
-          zstd -dc /tmp/bpf-linker.tar.zst | tar -xf - -C "$HOME/.cargo/bin"
-          bpf-linker --version
-
-      - name: Build eBPF object
-        run: |
-          set -euo pipefail
-          cd honk-src/crates/honk-ebpf
-          cargo build --release -Zbuild-std=core --target bpfel-unknown-none
-          readelf -S target/bpfel-unknown-none/release/honk-ebpf | grep -q '\.BTF'
-
-      - name: Install zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.1
-
-      - name: Fetch embedded doona
-        run: |
-          set -euo pipefail
-          cd honk-src
-          dir=$(ci/fetch-doona.sh)
-          echo "HONK_DOONA_DIR=$dir" >> "$GITHUB_ENV"
-          mkdir -p ../module/doona
-          cp -r "$dir"/LICENSE "$dir"/LICENSES "$dir"/NOTICE "$dir"/THIRD-PARTY-NOTICES.txt ../module/doona/ 2>/dev/null || true
-
-      - name: Build patched honk-core
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd honk-src
-          T="$HONK_TARGET"
-          export ZIGCC_TARGET="aarch64-linux-musl"
-          L=$(printf '%s' "$T" | tr '-' '_')
-          U=$(printf '%s' "$T" | tr 'a-z-' 'A-Z_')
-          eval "export CC_${L}=\$PWD/ci/zigcc"
-          eval "export CXX_${L}=\$PWD/ci/zigcxx"
-          eval "export CARGO_TARGET_${U}_LINKER=\$PWD/ci/zigcc"
-          eval "export CARGO_TARGET_${U}_RUSTFLAGS='-C link-self-contained=no'"
-          export BINDGEN_EXTRA_CLANG_ARGS="$(ci/zig-bindgen-env "$ZIGCC_TARGET")"
-          cargo build --release -p honk-core --no-default-features \
-            --features clash-api,ebpf,rprx,native-ui --target "$T"
-          cp "target/${T}/release/honk-core" ../module/bin/honk-core
-          chmod 0755 ../module/bin/honk-core
-
-      - name: Package module
+      - name: Package Magisk / KernelSU module
         run: python3 scripts/package.py --binary module/bin/honk-core --require-binary
 
-      - name: Package standalone binary (online install path)
+      - name: Include matching upstream source and embedded UI source
         run: |
           set -euo pipefail
-          tar -czf "dist/honk-core-${HONK_REF}-${HONK_TARGET}.tar.gz" -C module/bin honk-core
-
-      - name: Add patched corresponding source (GPL)
-        run: |
-          set -euo pipefail
-          tar -czf "dist/honk-source-${HONK_REF}-android.tar.gz" \
-            --exclude='honk-src/target' \
-            --exclude='honk-src/crates/honk-ebpf/target' \
-            honk-src
-          (cd honk-src && ci/fetch-doona.sh --source ../dist)
+          curl -fL --retry 3 -o "dist/honk-source-${HONK_VERSION}.tar.gz" \
+            "https://github.com/daeuniverse/honk/archive/refs/tags/${HONK_VERSION}.tar.gz"
+          RELEASE_JSON="$(curl -fsSL --retry 3 "https://api.github.com/repos/daeuniverse/honk/releases/tags/${HONK_VERSION}")"
+          DOONA_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | startswith("doona-source-")) | .browser_download_url' | head -n 1)"
+          if [ -n "$DOONA_URL" ] && [ "$DOONA_URL" != "null" ]; then
+            DOONA_NAME="${DOONA_URL##*/}"
+            curl -fL --retry 3 -o "dist/$DOONA_NAME" "$DOONA_URL"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
