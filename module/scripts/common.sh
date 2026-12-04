@@ -366,6 +366,13 @@ detect_vpn() {
     return 1
 }
 
+is_cellular_iface() {
+    case "${1:-}" in
+        rmnet_data[0-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 default_iface() {
     if have ip; then
         # Android's main table often has no default route; the active network
