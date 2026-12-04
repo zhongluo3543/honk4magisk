@@ -22,7 +22,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE = ROOT / "module"
 VERSION = "0.0.0"
-SOURCE_TAG = "debug.2026.10.15.native-api.1"
+SOURCE_TAG = "daeuniverse/honk@40b1fad4c1d9b70487c99e23ad32b7216f59d62e"
 
 
 def module_version() -> str:
@@ -134,8 +134,8 @@ def main() -> int:
         "module": "honk4magisk",
         "version": version,
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "honk_source": f"Glassyiris/honk {SOURCE_TAG}",
-        "patches": "Android 6.6 gate, /data/adb lock path, optional cgroup capture, non-fatal ip_forward, eBPF 6.6 stack frames, eBPF WAN-dispatch socket bypass, bundled CA fallback, Android kernel suffix parse",
+        "honk_source": SOURCE_TAG,
+        "patches": "official daeuniverse/honk pin, Android writable lock path, Android kernel suffix parsing; cellular-only rmnet policy in module controller",
         "binary_sha256": sha256(binary) if binary and binary.is_file() else None,
     }
     (stage / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
