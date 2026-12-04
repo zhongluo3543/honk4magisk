@@ -92,7 +92,7 @@ start_engine_inner() {
     # Android often ships a tiny RLIMIT_MEMLOCK (64 KiB). Root can raise it;
     # this must happen before exec so the BPF map loader inherits it.
     ulimit -l unlimited 2>/dev/null || log WARN "could not raise RLIMIT_MEMLOCK; BPF map creation may fail"
-    log INFO "starting $HONK_BIN (legacy_kernel=$HONK_ALLOW_LEGACY_KERNEL skip_cgroup=$HONK_SKIP_CGROUP quic_gso=$HONK_QUIC_GSO pin=$HONK_PIN wan=$(default_iface))"
+    log INFO "starting $HONK_BIN (legacy_kernel=$HONK_ALLOW_LEGACY_KERNEL quic_gso=$HONK_QUIC_GSO pin=$HONK_PIN wan=$(default_iface))"
     if have nohup; then
         nohup "$HONK_BIN" \
             --config "$HONK_CONF" \
