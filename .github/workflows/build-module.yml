@@ -1,4 +1,5 @@
 name: build-module
+# Rebuild pinned V1Eerie/Glassyiris Android core on module source changes
 
 on:
   workflow_dispatch:
