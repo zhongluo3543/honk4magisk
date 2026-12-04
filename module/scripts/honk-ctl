@@ -82,7 +82,7 @@ start_engine_inner() {
     rotate_log
     rm -f "$HONK_PID"
 
-    export HONK_ALLOW_LEGACY_KERNEL HONK_SKIP_CGROUP
+    export HONK_ALLOW_LEGACY_KERNEL
     export RUST_LOG="${RUST_LOG:-$HONK_LOG_LEVEL}"
     if [ -r /sys/kernel/btf/vmlinux ]; then
         export HONK_VMLINUX_BTF=/sys/kernel/btf/vmlinux
