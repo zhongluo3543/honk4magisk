@@ -17,6 +17,7 @@ honk4magisk control
   honk-ctl restart          stop + start
   honk-ctl reload           SIGHUP the running engine (config re-apply)
   honk-ctl status           show a one-screen status
+  honk-ctl set-cellular-only 0|1  toggle cellular-only interception
   honk-ctl diag             write /data/adb/honk/run/diag.txt for support
   honk-ctl log [N]          tail the engine and service logs
   honk-ctl ui               open doona at 127.0.0.1:9527/ui/ via am
@@ -55,8 +56,13 @@ start_engine_inner() {
         return 2
     fi
     active_wan=$(default_iface)
-    if ! is_cellular_iface "$active_wan"; then
-        log INFO "cellular-only policy: active interface '${active_wan:-none}' is not rmnet_data; Wi-Fi/other networks remain direct"
+    if [ -z "$active_wan" ]; then
+        log INFO "no active default interface; waiting for network"
+        restore_selinux
+        return 2
+    fi
+    if [ "$HONK_CELLULAR_ONLY" = "1" ] && ! is_cellular_iface "$active_wan"; then
+        log INFO "cellular-only policy: active interface '$active_wan' is not rmnet_data; Wi-Fi/other networks remain direct"
         restore_selinux
         return 2
     fi
@@ -83,6 +89,7 @@ start_engine_inner() {
     rm -f "$HONK_PID"
 
     export HONK_ALLOW_LEGACY_KERNEL
+    [ "$HONK_SKIP_CGROUP" = "1" ] && export HONK_SKIP_CGROUP=1 || unset HONK_SKIP_CGROUP
     export RUST_LOG="${RUST_LOG:-$HONK_LOG_LEVEL}"
     if [ -r /sys/kernel/btf/vmlinux ]; then
         export HONK_VMLINUX_BTF=/sys/kernel/btf/vmlinux
@@ -216,7 +223,7 @@ watch_engine() {
     last_iface=$(cat "$HONK_RUN/wan" 2>/dev/null)
     candidate_iface=""
     candidate_count=0
-    log INFO "cellular-only watcher started (PID $$, active WAN=${last_iface:-none})"
+    log INFO "network watcher started (PID $, cellular_only=$HONK_CELLULAR_ONLY, active WAN=${last_iface:-none})"
     while :; do
         if [ ! -d "$MODDIR" ] || [ -f "$MODDIR/disable" ]; then
             log INFO "module removed/disabled; stopping"
@@ -242,18 +249,18 @@ watch_engine() {
         fi
 
         current_iface=$(default_iface)
-        if ! is_cellular_iface "$current_iface"; then
+        if [ -z "$current_iface" ] || { [ "$HONK_CELLULAR_ONLY" = "1" ] && ! is_cellular_iface "$current_iface"; }; then
             # Stop immediately when Wi-Fi or any non-cellular network becomes
             # the active Android default. No packet on wlan0 is intercepted.
             if is_running; then
-                log INFO "non-cellular default '${current_iface:-none}' detected; stopping Honk, Wi-Fi remains direct"
+                log INFO "network policy excludes '${current_iface:-none}' (cellular_only=$HONK_CELLULAR_ONLY); stopping Honk"
                 HONK_FROM_WATCH=1
                 stop_engine quiet
             fi
             last_iface=""
             candidate_iface=""
             candidate_count=0
-            [ -f "$HONK_RUN/paused" ] || printf 'wifi-or-noncellular\n' > "$HONK_RUN/paused"
+            [ -f "$HONK_RUN/paused" ] || printf 'network-policy\n' > "$HONK_RUN/paused"
             sleep 1
             continue
         fi
@@ -391,6 +398,7 @@ status_engine() {
     else
         printf '  running:     no\n'
     fi
+    printf '  cellular only: %s\n' "$([ "$HONK_CELLULAR_ONLY" = "1" ] && printf yes || printf no)"
     printf '  doona:       %s\n' "$(api_url)"
     iface=$(default_iface)
     printf '  wan:         %s\n' "${iface:-none}"
@@ -470,6 +478,28 @@ start_watcher() {
     else
         "$SCRIPT_DIR/honk-ctl" watch >> "$HONK_RUN/watch.log" 2>&1 &
     fi
+}
+
+set_cellular_only() {
+    value=$1
+    case "$value" in 0|1) ;; *) log ERROR "usage: honk-ctl set-cellular-only 0|1"; return 2 ;; esac
+    ensure_dirs || return 1
+    conf="$HONK_DIR/honk.conf"
+    [ -f "$conf" ] || : > "$conf"
+    tmp="$conf.tmp.$"
+    if grep -q '^[[:space:]]*HONK_CELLULAR_ONLY=' "$conf"; then
+        sed "s/^[[:space:]]*HONK_CELLULAR_ONLY=.*/HONK_CELLULAR_ONLY=$value/" "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+    else
+        cat "$conf" > "$tmp" || return 1
+        printf '\\nHONK_CELLULAR_ONLY=%s\\n' "$value" >> "$tmp"
+    fi
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$conf" || return 1
+    log INFO "cellular-only mode set to $value"
+    stop_engine quiet
+    rm -f "$HONK_RUN/stopped"
+    start_watcher
+    return 0
 }
 
 repair_engine() {
@@ -577,6 +607,7 @@ case "$cmd" in
     restart) shift; stop_engine quiet; start_engine "$@"; start_watcher ;;
     reload) reload_engine ;;
     status) status_engine ;;
+    set-cellular-only) shift; set_cellular_only "${1:-}" ;;
     diag) diag_engine ;;
     log) shift; n=${1:-120}; tail -n "$n" "$HONK_LOG" 2>/dev/null; printf '\n--- service ---\n'; tail -n "$n" "$HONK_SERVICE_LOG" 2>/dev/null ;;
     ui) url=$(api_url); if am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1; then log INFO "opened $url"; else printf '%s\n' "$url"; fi ;;
