@@ -1,6 +1,6 @@
 # honk4magisk
 
-在 Android 上以 **eBPF / TC** 透明代理手机自身全部 TCP/UDP 流量的 Magisk /
+在 Android 上以 **eBPF / TC** 透明代理手机移动数据 TCP/UDP 流量的 Magisk /
 KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)，
 控制面板是 [doona](https://github.com/Zakkaus/doona)。
 
@@ -164,8 +164,7 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 
 ## 构建
 
-需要 Linux + Rust stable/nightly + `bpf-linker` + zig 0.14.1 + cmake/libclang。
-仓库自带 GitHub Actions：
+推荐直接使用 GitHub Actions；它在原生 ARM64 runner 上调用上游官方构建脚本。若本地构建，必须有 Docker/Podman、上游指定的 Rust stable/nightly、bpf-linker 0.11.0、clang/libclang 和 cmake。仓库自带 GitHub Actions：
 
 ```text
 Actions -> build-module -> Run workflow
@@ -173,7 +172,7 @@ Actions -> build-module -> Run workflow
 
 它会检出指定的官方 `daeuniverse/honk` 提交，按上游流程先构建带 BTF 的 eBPF 对象，再在 ARM64 runner 上通过 Alpine 3.24 构建静态 musl 核心，嵌入官方固定版本 doona，最后打包 KernelSU/Magisk ZIP，并附带完全匹配的 Honk/doona 源码。
 
-Linux/WSL 本地构建（主机测试不能替代 PLZ110 真机验证）：
+Linux/WSL 本地构建只支持当前主机架构；x86_64 WSL 会生成 x86_64 测试核心，不能刷入 ARM64 手机。要生成 PLZ110 模块请用上面的 ARM64 Actions：
 
 ```sh
 ./scripts/build-wsl.sh /mnt/d/code/honk4magisk
@@ -216,7 +215,7 @@ su -c 'rm -rf /data/adb/honk'
 
 ## 许可
 
-模块脚本与补丁：GPL-3.0-only。honk 与 doona 均为 GPL-3.0-only；二进制和
+模块脚本：GPL-3.0-only。honk 与 doona 均为 GPL-3.0-only；二进制和
 对应源码的发布方式见 [SOURCE.md](SOURCE.md)。doona 自己的 GPL 副本已合并
 到根目录 [LICENSE](LICENSE)，第三方组件声明集中在
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
