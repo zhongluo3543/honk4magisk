@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  HONK_TAG: debug.2026.10.15.native-api.1
+  HONK_REF: 40b1fad4c1d9b70487c99e23ad32b7216f59d62e
   HONK_TARGET: aarch64-unknown-linux-musl
 
 jobs:
@@ -25,18 +25,16 @@ jobs:
           sudo apt-get install -y \
             clang llvm libbpf-dev pkg-config cmake libclang-dev zstd curl zip
 
-      - name: Fetch pinned honk source
+      - name: Fetch latest official Honk source (pinned commit)
         run: |
           set -euo pipefail
           mkdir -p honk-src
           curl -fsSL --retry 3 -o /tmp/honk.tar.gz \
-            "https://github.com/Glassyiris/honk/archive/refs/tags/${HONK_TAG}.tar.gz"
+            "https://github.com/daeuniverse/honk/archive/${HONK_REF}.tar.gz"
           tar -xzf /tmp/honk.tar.gz -C honk-src --strip-components=1
 
-      - name: Apply Android 6.6 compatibility patches
-        run: |
-          python3 scripts/patch-honk.py --src honk-src
-          python3 scripts/patch-ebpf-stack.py --src honk-src
+      - name: Apply Android 17 / Linux 6.12 compatibility patches
+        run: python3 scripts/patch-honk.py --src honk-src
 
       - name: Read pinned Rust toolchains
         id: tc
@@ -121,12 +119,12 @@ jobs:
       - name: Package standalone binary (online install path)
         run: |
           set -euo pipefail
-          tar -czf "dist/honk-core-${HONK_TAG}-${HONK_TARGET}.tar.gz" -C module/bin honk-core
+          tar -czf "dist/honk-core-${HONK_REF}-${HONK_TARGET}.tar.gz" -C module/bin honk-core
 
       - name: Add patched corresponding source (GPL)
         run: |
           set -euo pipefail
-          tar -czf "dist/honk-source-${HONK_TAG}-android.tar.gz" \
+          tar -czf "dist/honk-source-${HONK_REF}-android.tar.gz" \
             --exclude='honk-src/target' \
             --exclude='honk-src/crates/honk-ebpf/target' \
             honk-src
