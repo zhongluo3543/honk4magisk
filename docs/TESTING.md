@@ -1,12 +1,10 @@
-# Device test plan
+# PLZ110 Android 17 device test plan
 
-The goal of the first round is to answer one question: **does the patched
-compiled-routing datapath load and carry traffic on this 6.6.118 kernel?**
-Do not add subscriptions or complex rules before that is proven.
+Target: Android 17, Linux 6.12.69-android16, arm64-v8a, KernelSU 4.1.3, SELinux Enforcing. The current module builds the upstream Honk source commit `40b1fad4c1d9b70487c99e23ad32b7216f59d62e`.
 
-## 0. Before flashing
+The GitHub Actions success proves that the upstream eBPF object and ARM64 musl core compile and package. It does not prove that the phone's vendor kernel, netd cgroup hooks, SELinux policy or cellular driver accepts the datapath.
 
-Record:
+## 1. Before flashing
 
 ```sh
 uname -r
@@ -16,95 +14,54 @@ getprop ro.product.device
 settings get global private_dns_mode
 ```
 
-Keep a second management path (ADB or a terminal app) available.
+Keep ADB or a root terminal available for rollback.
 
-## 1. Install and capture startup
+## 2. Startup and diagnostics
 
-After flashing the zip and rebooting:
+After flashing and rebooting:
 
 ```sh
-su -c 'honk-ctl start'
 su -c 'honk-ctl status'
 su -c 'honk-ctl diag'
+su -c 'honk-ctl log 200'
 ```
 
-Send `/data/adb/honk/run/diag.txt`. It contains kernel/BTF/cgroup/tc/iptables
-output and log tails; it intentionally does **not** dump node credentials.
+Success should include eBPF loaded/attached, TC hooks attached, native API ready and the engine running. A cgroup socket identity or TCP sock_ops attach error is a startup blocker; collect `diag.txt`, `service.log`, `honk.log`, AVC messages and relevant dmesg lines.
 
-If `start` fails, also send:
+## 3. Cellular-only policy
 
-```sh
-su -c 'honk-ctl log 300'
-su -c 'dmesg | grep -i -E "bpf|verifier|honk" | tail -n 200'
-su -c 'logcat -d -t 500 | grep -i -E "honk|avc: denied"'
-```
+1. Turn Wi-Fi off and mobile data on; confirm active WAN is `rmnet_dataN` and Honk starts.
+2. Turn Wi-Fi on; confirm the controller stops the datapath and Wi-Fi traffic stays direct.
+3. Turn Wi-Fi off again; confirm Honk resumes on the current `rmnet_dataN`.
+4. Toggle mobile data and verify interface changes (for example rmnet_data3 → rmnet_data4) are detected without leaving stale hooks.
+5. Confirm VPN default routes pause the engine.
 
-**Success markers in `honk.log`**: `eBPF loaded and attached`,
-`dae0 programs attached`, `tproxy_sk_lookup attached`, `Router ready`, and
-`honk-core is running.` The first startup is the go/no-go point.
+## 4. Traffic matrix
 
-**First device run (2026-10-18) found two pre-eBPF blockers**, both fixed in
-this build: (1) `No CA certificates were loaded from the system` because the
-Linux-musl binary has no Android platform cert store; (2) `auto` resolved
-`rmnet_data2` while Android's real default was `wlan0`. The new build logs
-`CA bundle ready` or `using bundled webpki roots`, and
-`wan_interface set to wlan0`. If the next run stops again, send the new
-`honk.log` plus `diag.txt`; the first line after `Loading real eBPF` is the
-next decision point.
+With one known-good proxy node and a controlled route policy, test:
 
-Local build evidence: the same patched source loaded the real eBPF datapath on
-a WSL 6.6.87 kernel (x86_64) and completed a TCP direct end-to-end test. The
-aarch64 binary is built; qemu-user cannot execute the `bpf()` map syscall, so
-the aarch64 datapath must be verified on the phone.
+- IPv4 TCP: HTTP and HTTPS.
+- IPv4 UDP: DNS and a UDP-capable proxy protocol.
+- IPv6 TCP and UDP on a network with IPv6.
+- QUIC: Hysteria2, TUIC or Juicity.
+- VMess UoT v2 only with a compatible server.
+- WebSocket over IPv4 and IPv6.
+- WebRTC/STUN in the browser; compare public IPv4/IPv6 candidates with proxy egress.
+- DNS behavior and apps using hard-coded DoH.
 
-## 2. Prove the datapath with direct
+Android QUIC UDP GSO is disabled by default. Keep it disabled during baseline testing. Only set `HONK_QUIC_GSO=1` after baseline tests pass, then compare stability and throughput.
 
-- Open `http://127.0.0.1:9527/ui/`; create the administrator.
-- Keep `fallback: direct` for now.
-- Check that a browser, an app and `ping` still work.
-- If the API is up but traffic is black-holed, stop immediately:
-  `su -c 'honk-ctl stop'` and send logs.
+## 5. Private DNS and rollback
 
-## 3. Add one node
-
-- Add one node in doona, or edit `config.d/node.dae`.
-- Create a group in doona (or `config.d/route.dae`), then change
-  `fallback: direct` to the group.
-- Save/reload and check the engine's `applied`/`rejected` line.
-- Test: HTTP, HTTPS, a UDP/QUIC app if the protocol supports UDP, and IPv6 if
-  the network has it.
-- Check `honk-ctl status` and `honk-ctl log 200`.
-
-## 4. DNS / Private DNS
-
-- `settings get global private_dns_mode` while honk runs should be `off`.
-- Resolve a few domains; if they fail, try `HONK_MANAGE_PRIVATE_DNS=0` and
-  report the difference.
-- `honk-ctl stop` should restore the previous mode.
-
-## 5. VPN / network switching
-
-- Turn Wi-Fi off/on, mobile data off/on.
-- Start a VPN app; honk should pause. Stop the VPN; honk should resume.
-- Check the watcher: `su -c 'cat /data/adb/honk/run/watch.pid'`.
-
-## 6. Rollback
+The module must leave Android Private DNS unchanged. Verify before and after install/start/stop:
 
 ```sh
+settings get global private_dns_mode
 su -c 'honk-ctl stop'
 ```
 
-If the phone has no network after boot, use ADB/terminal to stop honk, or
-disable the module in the manager and reboot. `/data/adb/honk` is preserved.
+If traffic fails, stop the engine immediately. If necessary disable the module in KernelSU/Magisk and reboot. The persistent configuration and logs remain under `/data/adb/honk`.
 
-## What to send back
+## 6. What to report
 
-1. `uname -r`, device model, Android version, root manager + version.
-2. `diag.txt` (first start).
-3. `honk.log` + `service.log` if the API did not come up.
-4. The exact step that failed (start, doona, direct traffic, proxied traffic,
-   DNS, IPv6, VPN).
-5. Whether `honk-ctl stop` restores network and Private DNS.
-
-Do not paste node credentials or subscription URLs. Redact them if you send a
-config.
+Send the kernel/build/root-manager details, `/data/adb/honk/run/diag.txt`, service/core logs, AVC denials and the exact test that failed. Redact node credentials and subscription URLs.
