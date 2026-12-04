@@ -2,14 +2,26 @@ name: build-module
 
 on:
   workflow_dispatch:
+    inputs:
+      honk_ref:
+        description: Official daeuniverse/honk commit, branch or tag
+        required: true
+        default: 40b1fad4c1d9b70487c99e23ad32b7216f59d62e
+        type: string
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-module.yml'
+      - 'module/**'
+      - 'scripts/patch-honk.py'
+      - 'scripts/package.py'
     tags: ["v*"]
 
 permissions:
   contents: write
 
 env:
-  HONK_REF: 40b1fad4c1d9b70487c99e23ad32b7216f59d62e
+  HONK_REF: ${{ inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
   HONK_TARGET: aarch64-unknown-linux-musl
 
 jobs:
