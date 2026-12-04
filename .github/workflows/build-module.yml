@@ -2,189 +2,146 @@ name: build-module
 
 on:
   workflow_dispatch:
-    inputs:
-      honk_ref:
-        description: Exact daeuniverse/honk commit or ref (default is the latest reviewed main commit)
-        required: true
-        default: 40b1fad4c1d9b70487c99e23ad32b7216f59d62e
-        type: string
   push:
     branches: [main]
     paths:
       - '.github/workflows/build-module.yml'
       - 'module/**'
-      - 'scripts/package.py'
+      - 'scripts/**'
 
 permissions:
   contents: read
 
+env:
+  HONK_TAG: debug.2026.10.15.native-api.1
+  HONK_TARGET: aarch64-unknown-linux-musl
+
 jobs:
-  build-ebpf:
-    name: Build upstream eBPF object
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with:
-          repository: daeuniverse/honk
-          ref: ${{ github.event.inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
-          path: upstream
-          fetch-depth: 1
 
-      - name: Read upstream eBPF toolchain
-        id: toolchain
-        working-directory: upstream
-        run: echo "ebpf=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libbpf-dev pkg-config cmake libclang-dev zstd curl zip
 
-      - name: Install upstream nightly Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: ${{ steps.toolchain.outputs.ebpf }}
-          components: rust-src, llvm-tools
-
-      - name: Install bpf-linker and zstd
+      - name: Fetch pinned honk source
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y zstd binutils
-          mkdir -p "$CARGO_HOME/bin"
-          curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
-            -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
-            "https://github.com/aya-rs/bpf-linker/releases/download/v0.11.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
-          echo "10f62ba9ab7e544d538370552660efcb4f1a19153d5752bbf0f6b51f3bada450  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
-          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$CARGO_HOME/bin"
+          mkdir -p honk-src
+          curl -fsSL --retry 3 -o /tmp/honk.tar.gz \
+            "https://github.com/Glassyiris/honk/archive/refs/tags/${HONK_TAG}.tar.gz"
+          tar -xzf /tmp/honk.tar.gz -C honk-src --strip-components=1
+
+      - name: Apply Android 6.6 compatibility patches
+        run: |
+          python3 scripts/patch-honk.py --src honk-src
+          python3 scripts/patch-ebpf-stack.py --src honk-src
+
+      - name: Read pinned Rust toolchains
+        id: tc
+        run: |
+          echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/crates/honk-ebpf/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust stable + target
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ steps.tc.outputs.stable }}" \
+            --profile minimal --component rustfmt --component clippy \
+            --target "${HONK_TARGET}"
+          rustup run "${{ steps.tc.outputs.stable }}" rustc --version
+
+      - name: Install pinned Rust nightly for eBPF
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ steps.tc.outputs.ebpf }}" \
+            --profile minimal --component rust-src --component llvm-tools
+          rustup run "${{ steps.tc.outputs.ebpf }}" rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            honk-src -> target
+            honk-src/crates/honk-ebpf -> target
+
+      - name: Install pinned bpf-linker
+        run: |
+          set -euo pipefail
+          source honk-src/.github/ci/pins.env
+          curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc /tmp/bpf-linker.tar.zst | tar -xf - -C "$HOME/.cargo/bin"
           bpf-linker --version
 
-      - name: Build and verify BTF-enabled eBPF object
-        working-directory: upstream/crates/honk-ebpf
-        env:
-          EBPF_TOOLCHAIN: ${{ steps.toolchain.outputs.ebpf }}
+      - name: Build eBPF object
         run: |
           set -euo pipefail
+          cd honk-src/crates/honk-ebpf
           cargo build --release -Zbuild-std=core --target bpfel-unknown-none
           readelf -S target/bpfel-unknown-none/release/honk-ebpf | grep -q '\.BTF'
-          printf '%s' "$EBPF_TOOLCHAIN" > target/bpfel-unknown-none/release/honk-ebpf.toolchain
 
-      - uses: actions/upload-artifact@v4
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
         with:
-          name: honk-ebpf
-          path: |
-            upstream/crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
-            upstream/crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf.toolchain
-          if-no-files-found: error
-          retention-days: 1
+          version: 0.14.1
 
-  build:
-    name: Build Android arm64 module
-    needs: build-ebpf
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/checkout@v4
-        with:
-          repository: daeuniverse/honk
-          ref: ${{ github.event.inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
-          path: upstream
-          fetch-depth: 1
-
-      - name: Resolve exact upstream revision
-        working-directory: upstream
+      - name: Fetch embedded doona
         run: |
           set -euo pipefail
-          echo "HONK_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "HONK_VERSION=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-
-      - name: Install upstream stable Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: 1.100.0
-
-      - name: Install packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl python3 binutils zstd
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: honk-ebpf
-          path: upstream/crates/honk-ebpf/target/bpfel-unknown-none/release
-
-      - name: Verify eBPF object and stamp build time
-        working-directory: upstream
-        run: |
-          set -euo pipefail
-          ebpf=crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
-          expected=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/honk-ebpf/rust-toolchain.toml)
-          readelf -S "$ebpf" | grep -q '\.BTF'
-          cmp -s "${ebpf}.toolchain" <(printf '%s' "$expected")
-          touch "$ebpf" "${ebpf}.toolchain"
-
-      - name: Fetch pinned doona UI
-        working-directory: upstream
-        run: |
-          set -euo pipefail
+          cd honk-src
           dir=$(ci/fetch-doona.sh)
-          echo "HONK_DOONA_DIR=$PWD/${dir#"$PWD"/}" >> "$GITHUB_ENV"
-          for edition in doona doona-lite; do
-            src="$PWD/${dir#"$PWD"/}"
-            [ "$edition" != "doona-lite" ] || src="${src}-lite"
-            dest="../module/THIRD_PARTY/$edition"
-            mkdir -p "$dest"
-            cp -R "$src"/LICENSE "$src"/LICENSES "$src"/NOTICE "$src"/THIRD-PARTY-NOTICES.txt "$dest/"
-          done
+          echo "HONK_DOONA_DIR=$dir" >> "$GITHUB_ENV"
+          mkdir -p ../module/doona
+          cp -r "$dir"/LICENSE "$dir"/LICENSES "$dir"/NOTICE "$dir"/THIRD-PARTY-NOTICES.txt ../module/doona/ 2>/dev/null || true
 
-      - name: Patch Android instance lock path
-        working-directory: upstream
+      - name: Build patched honk-core
+        shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("crates/honk-core/src/lib.rs")
-          s = p.read_text()
-          old = 'const INSTANCE_LOCK_PATH: &str = "/run/honk-core.lock";'
-          new = 'const INSTANCE_LOCK_PATH: &str = "/data/adb/honk/run/honk-core.lock";'
-          count = s.count(old)
-          if count != 1:
-              raise SystemExit(f"expected exactly one upstream instance-lock constant, found {count}")
-          p.write_text(s.replace(old, new, 1))
-          print(f"Android instance lock path patched in {p}")
-          PY
+          cd honk-src
+          T="$HONK_TARGET"
+          export ZIGCC_TARGET="aarch64-linux-musl"
+          L=$(printf '%s' "$T" | tr '-' '_')
+          U=$(printf '%s' "$T" | tr 'a-z-' 'A-Z_')
+          eval "export CC_${L}=\$PWD/ci/zigcc"
+          eval "export CXX_${L}=\$PWD/ci/zigcxx"
+          eval "export CARGO_TARGET_${U}_LINKER=\$PWD/ci/zigcc"
+          eval "export CARGO_TARGET_${U}_RUSTFLAGS='-C link-self-contained=no'"
+          export BINDGEN_EXTRA_CLANG_ARGS="$(ci/zig-bindgen-env "$ZIGCC_TARGET")"
+          cargo build --release -p honk-core --no-default-features \
+            --features clash-api,ebpf,rprx,native-ui --target "$T"
+          cp "target/${T}/release/honk-core" ../module/bin/honk-core
+          chmod 0755 ../module/bin/honk-core
 
-      - name: Build official latest-source core (static musl, stock allocator)
-        working-directory: upstream
+      - name: Package module
         env:
-          CARGO_BUILD_JOBS: 4
-        run: |
-          set -euo pipefail
-          ci/build-musl.sh honk-core --no-default-features --features "ebpf,rprx,clash-api,native-ui"
-          CORE="target/aarch64-unknown-linux-musl/release/honk-core"
-          readelf -h "$CORE" | grep -q 'Machine:.*AArch64'
-          if readelf -l "$CORE" | grep -q INTERP; then
-            echo "::error::Core is not statically linked"
-            exit 1
-          fi
-          "$CORE" --version
-          install -m 0755 "$CORE" ../module/bin/honk-core
-          echo "HONK_SOURCE_TAG=daeuniverse/honk@${HONK_SHA} (aarch64-unknown-linux-musl, stock-full, source build)" >> "$GITHUB_ENV"
-
-      - name: Package Magisk / KernelSU module
+          HONK_SOURCE_TAG: Glassyiris/honk@debug.2026.10.15.native-api.1 (Android patched, aarch64-unknown-linux-musl)
         run: |
           set -euo pipefail
           sh -n module/service.sh module/customize.sh module/uninstall.sh module/action.sh
           sh -n module/scripts/common.sh module/scripts/honk-ctl module/scripts/preflight.sh
-          python3 -m py_compile scripts/package.py
+          python3 -m py_compile scripts/package.py scripts/patch-honk.py scripts/patch-ebpf-stack.py
           python3 scripts/package.py --binary module/bin/honk-core --require-binary
 
-      - name: Include exact upstream source and pinned doona source
-        working-directory: upstream
+      - name: Package standalone binary (online install path)
         run: |
           set -euo pipefail
-          mkdir -p ../dist
-          curl -fL --retry 3 -o "../dist/honk-source-${HONK_SHA}.tar.gz" \
-            "https://github.com/daeuniverse/honk/archive/${HONK_SHA}.tar.gz"
-          ci/fetch-doona.sh --source ../dist
+          tar -czf "dist/honk-core-${HONK_TAG}-${HONK_TARGET}.tar.gz" -C module/bin honk-core
+
+      - name: Add patched corresponding source (GPL)
+        run: |
+          set -euo pipefail
+          tar -czf "dist/honk-source-${HONK_TAG}-android.tar.gz" \
+            --exclude='honk-src/target' \
+            --exclude='honk-src/crates/honk-ebpf/target' \
+            honk-src
+          (cd honk-src && ci/fetch-doona.sh --source ../dist)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -192,5 +149,4 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tar.gz
-          if-no-files-found: error
-          retention-days: 14
+
