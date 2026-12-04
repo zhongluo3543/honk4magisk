@@ -49,6 +49,13 @@ touch "$EBPF" "$EBPF.toolchain"
 echo "==> fetching pinned doona UI"
 DOONA_DIR=$(cd "$SRC" && ci/fetch-doona.sh)
 export HONK_DOONA_DIR="$DOONA_DIR"
+for edition in doona doona-lite; do
+    src="$DOONA_DIR"
+    [ "$edition" != "doona-lite" ] || src="${src}-lite"
+    dest="$REPO/module/THIRD_PARTY/$edition"
+    mkdir -p "$dest"
+    cp -R "$src"/LICENSE "$src"/LICENSES "$src"/NOTICE "$src"/THIRD-PARTY-NOTICES.txt "$dest/"
+done
 
 echo "==> building upstream $TARGET core"
 (
