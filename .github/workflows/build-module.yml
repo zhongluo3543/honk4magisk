@@ -15,17 +15,17 @@ on:
       - 'module/**'
       - 'scripts/patch-honk.py'
       - 'scripts/package.py'
-    tags: ["v*"]
 
 permissions:
   contents: write
 
 env:
-  HONK_REF: ${{ inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
   HONK_TARGET: aarch64-unknown-linux-musl
 
 jobs:
   build:
+    env:
+      HONK_REF: ${{ inputs.honk_ref || '40b1fad4c1d9b70487c99e23ad32b7216f59d62e' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
