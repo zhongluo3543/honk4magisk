@@ -63,8 +63,15 @@ if readelf -l "$CORE" | grep -q INTERP; then
     exit 1
 fi
 
+if [ "$TARGET" != "aarch64-unknown-linux-musl" ]; then
+    mkdir -p "$REPO/dist"
+    install -m 0755 "$CORE" "$REPO/dist/honk-core-$TARGET"
+    echo "Built host-test core at $REPO/dist/honk-core-$TARGET; no ARM64 phone module was packaged."
+    exit 0
+fi
+
 mkdir -p "$REPO/module/bin"
 install -m 0755 "$CORE" "$REPO/module/bin/honk-core"
 export HONK_SOURCE_TAG="daeuniverse/honk@$REF ($TARGET, stock-full, source build)"
-echo "==> packaging module"
+echo "==> packaging ARM64 phone module"
 python3 "$REPO/scripts/package.py" --binary "$REPO/module/bin/honk-core" --require-binary
