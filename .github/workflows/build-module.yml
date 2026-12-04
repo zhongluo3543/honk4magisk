@@ -135,6 +135,23 @@ jobs:
             cp -R "$src"/LICENSE "$src"/LICENSES "$src"/NOTICE "$src"/THIRD-PARTY-NOTICES.txt "$dest/"
           done
 
+      - name: Patch Android instance lock path
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/honk-core/src/lib.rs")
+          s = p.read_text()
+          old = 'const INSTANCE_LOCK_PATH: &str = "/run/honk-core.lock";'
+          new = 'const INSTANCE_LOCK_PATH: &str = "/data/adb/honk/run/honk-core.lock";'
+          count = s.count(old)
+          if count != 1:
+              raise SystemExit(f"expected exactly one upstream instance-lock constant, found {count}")
+          p.write_text(s.replace(old, new, 1))
+          print(f"Android instance lock path patched in {p}")
+          PY
+
       - name: Build official latest-source core (static musl, stock allocator)
         working-directory: upstream
         env:
