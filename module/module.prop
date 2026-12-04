@@ -1,6 +1,6 @@
 id=honk4magisk
 name=honk4magisk
-version=v0.3.1
-versionCode=2026120502
+version=v0.3.2
+versionCode=2026120503
 author=honk4magisk
 description=eBPF transparent proxy for Android: honk-core + doona (experimental, KernelSU/Magisk)
