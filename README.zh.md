@@ -5,7 +5,7 @@ KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)
 控制面板是 [doona](https://github.com/Zakkaus/doona)。
 
 > **设备目标：** OnePlus PLZ110、Android 17、arm64、Linux 6.12.69、KernelSU。
-> 构建基于官方 `daeuniverse/honk` 固定提交；不降低上游 6.12 内核门槛。
+> 核心使用官方 `daeuniverse/honk` 已发布的 aarch64 musl `stock-full` 预编译版本；不自行改写核心，也不降低上游 6.12 内核门槛。
 > 真机 eBPF attach、SELinux 和 cgroup hook 仍需设备日志验证。
 
 ## 功能
@@ -36,7 +36,7 @@ TPROXY 路径，不依赖 NFQUEUE。
 ## 安装
 
 1. 使用 GitHub Actions `build-module` 的 artifact（`honk4magisk`）或 Release
-   里的 zip；zip 内置已打补丁的 aarch64 `honk-core` 和 doona。
+   里的 zip；zip 内置官方预编译的 aarch64 musl `stock-full` `honk-core`（含完整 API 与内嵌 doona UI）。
    如果拿到的是 source-only zip，请把二进制放到
    `/data/adb/honk/bin/honk-core`（0755），或设置 `HONK_BIN_URL` 后执行
    `honk-ctl fetch-binary`。
@@ -167,9 +167,7 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 Actions -> build-module -> Run workflow
 ```
 
-它会从官方 `daeuniverse/honk` 获取指定提交（默认固定到已核验的最新提交），应用
-[`scripts/patch-honk.py`](scripts/patch-honk.py) 中必要的 Android 运行目录和内核版本解析补丁，构建 aarch64
-musl `honk-core`，打包 KernelSU 模块 ZIP 和对应源码。
+它会从官方 `daeuniverse/honk` Releases 下载指定版本的 aarch64 musl `stock-full` 核心，读取 GitHub Release asset 的 SHA-256 并校验，随后打包 KernelSU/Magisk 模块 ZIP；同时附带对应上游源码和该版本的 doona 源码。无需在 Actions 中重新编译 Rust/eBPF 核心。
 
 Linux/WSL 本地构建（主机测试不能替代 PLZ110 真机验证）：
 
