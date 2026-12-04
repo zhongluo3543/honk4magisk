@@ -486,7 +486,7 @@ set_cellular_only() {
     ensure_dirs || return 1
     conf="$HONK_DIR/honk.conf"
     [ -f "$conf" ] || : > "$conf"
-    tmp="$conf.tmp.$"
+    tmp="${conf}.tmp.${PPID}"
     if grep -q '^[[:space:]]*HONK_CELLULAR_ONLY=' "$conf"; then
         sed "s/^[[:space:]]*HONK_CELLULAR_ONLY=.*/HONK_CELLULAR_ONLY=$value/" "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
     else
