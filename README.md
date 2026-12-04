@@ -1,15 +1,14 @@
 # honk4magisk
 
 An experimental Magisk / KernelSU / APatch module that runs
-[honk](https://github.com/daeuniverse/honk) as an **eBPF/TC transparent proxy
+[honk](https://github.com/Glassyiris/honk) as an **eBPF/TC transparent proxy
 for all TCP/UDP flows originated by an Android phone**, with
 [doona](https://github.com/Zakkaus/doona) as the dashboard.
 
-> Status: experimental. The current target is an arm64 Android 15 device with
-> kernel `6.6.118-android15-...-4k`. Upstream honk requires Linux 6.12+; this
-> project patches the compiled-routing gate down to 6.6 and skips the cgroup
-> capture that collides with Android's netd. Device logs are required to
-> validate it.
+> Status: experimental. The current target is an arm64 Android devices. This branch restores the pinned V1Eerie/Glassyiris
+> native-api implementation and its Android TC/eBPF compatibility patches.
+> Cgroup cookie/PID capture is skipped because Android netd owns those hooks;
+> process-name routing is consequently unavailable. Device testing is required.
 
 See [README.zh.md](README.zh.md) for the full Chinese documentation.
 
@@ -18,7 +17,7 @@ See [README.zh.md](README.zh.md) for the full Chinese documentation.
 - WAN-only interception of the phone's own TCP/UDP traffic.
 - TC redirect + `dae0`/`daens` + `sk_lookup`/TPROXY; no iptables TPROXY rules.
 - Embedded doona at `http://127.0.0.1:9527/ui/`.
-- Transparent DNS on 53/TCP+UDP, with Private DNS saved/restored.
+- Transparent DNS on 53/TCP+UDP; Android Private DNS is left untouched.
 - IPv4 and IPv6; VPN-aware pause; one-shot diagnostics.
 
 ## Install
