@@ -1,7 +1,7 @@
 # honk4magisk configuration. Doona reads and writes this single file.
 #
-# WAN-only: intercept every TCP/UDP flow originated by the phone.
-# No config.d/ include is used.
+# Cellular-only: module starts Honk only when Android's active default is rmnet_dataN.
+# Wi-Fi (wlan0) and all non-cellular networks are left direct. No config.d/ include is used.
 
 global {
     data_dir: '/data/adb/honk'
