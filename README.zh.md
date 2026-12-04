@@ -216,6 +216,4 @@ su -c 'rm -rf /data/adb/honk'
 ## 许可
 
 模块脚本：GPL-3.0-only。honk 与 doona 均为 GPL-3.0-only；二进制和
-对应源码的发布方式见 [SOURCE.md](SOURCE.md)。doona 自己的 GPL 副本已合并
-到根目录 [LICENSE](LICENSE)，第三方组件声明集中在
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+对应源码的发布方式见 [SOURCE.md](SOURCE.md)。模块 ZIP 会分别附带 doona 与 doona-lite 的 LICENSE、LICENSES、NOTICE 和第三方声明；Honk 的第三方组件声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
