@@ -5,8 +5,12 @@ KernelSU / APatch 模块。核心是 [honk](https://github.com/daeuniverse/honk)
 控制面板是 [doona](https://github.com/Zakkaus/doona)。
 
 > **设备目标：** OnePlus PLZ110、Android 17、arm64、Linux 6.12.69、KernelSU。
-> 核心使用官方 `daeuniverse/honk` 已发布的 aarch64 musl `stock-full` 预编译版本；不自行改写核心，也不降低上游 6.12 内核门槛。
+> 核心从官方 `daeuniverse/honk` 最新审阅提交 `40b1fad4` 源码构建，使用上游 Alpine 3.24 musl 构建流程和官方 eBPF 工具链；不使用旧 beta.7 核心包。
 > 真机 eBPF attach、SELinux 和 cgroup hook 仍需设备日志验证。
+
+## 上游同步内容
+
+本次同步到上游 `main`（提交 `40b1fad4`，较 beta.7 多 17 个提交），包含 VMess UDP-over-TCP v2、IPv6 WebSocket 修复、ECH 校验与发现加固、Hysteria2 UDP 热路径优化、QUIC GSO 开关、DNS bootstrap/cache 加固、REALITY 客户端版本兼容，以及 TLS 连接池 CLOSE-WAIT 修复。模块在 Android 默认关闭 QUIC UDP GSO，其他核心功能保持上游实现。
 
 ## 功能
 
@@ -36,7 +40,7 @@ TPROXY 路径，不依赖 NFQUEUE。
 ## 安装
 
 1. 使用 GitHub Actions `build-module` 的 artifact（`honk4magisk`）或 Release
-   里的 zip；zip 内置官方预编译的 aarch64 musl `stock-full` `honk-core`（含完整 API 与内嵌 doona UI）。
+   里的 zip；zip 内置从上游指定提交编译的 aarch64 musl `honk-core`（Clash API、Native API、内嵌 doona UI，stock allocator）。
    如果拿到的是 source-only zip，请把二进制放到
    `/data/adb/honk/bin/honk-core`（0755），或设置 `HONK_BIN_URL` 后执行
    `honk-ctl fetch-binary`。
@@ -79,6 +83,7 @@ v0.2.0 起不再使用 `config.d/`：node、group、dns、route、api 全部在
 | `HONK_ALLOW_LEGACY_KERNEL` | `0` | 使用上游 Linux 6.12 最低版本要求 |
 | `HONK_SKIP_CGROUP` | `0` | 保留官方 cgroup socket identity 功能；真机需验证 KernelSU attach 权限 |
 | `HONK_MANAGE_PRIVATE_DNS` | `0` | 不触碰 Android Private DNS |
+| `HONK_QUIC_GSO` | `0` | Android 默认关闭 QUIC UDP GSO，先保证蜂窝驱动兼容；验证后可改为 1 |
 | `HONK_SET_PERMISSIVE` | `0` | 最后手段：运行时 `setenforce 0`，停止时恢复；优先修 su 域策略 |
 | `HONK_PAUSE_ON_VPN` | `1` | 检测到 VPN 默认路由时暂停 |
 | `HONK_SELF_TEST` | `0` | 启动后 HTTP 自检；包内无预置节点，默认关闭以便先打开 doona；加节点后可改 1 |
@@ -113,8 +118,8 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 
 ## 限制
 
-- **Android 17 首次验证**：本设备满足上游 Linux 6.12 基线，但 eBPF verifier、TCX attach、cgroup hooks 和 SELinux 权限仍须通过真机日志确认；失败时先停止模块并收集 `honk-ctl diag`。
-- **cgroup 跳过**：`pname(...)` 不可用；控制面仍靠 socket mark 识别。
+- **Android 17 首次验证**：本设备满足上游 Linux 6.12 基线，但 eBPF verifier、TCX attach、必需的 cgroup socket-identity hooks 和 SELinux 权限仍须通过真机日志确认；失败时先停止模块并收集 `honk-ctl diag`。
+- **cgroup 限制**：当前上游核心需要附加 socket-identity cgroup hooks；若 Android netd 或 SELinux 拒绝 attach，核心会启动失败，当前模块不伪装提供跳过模式。
 - **NFQUEUE 关闭**：Android 无 nftables；ambiguous LAN UDP 不在 v1 范围。
 - **热点/共享未代理**：只代理手机自身；需要 LAN hooks 是后续工作。
 - **IPv6-only 网络**：默认接口检测先试 IPv4，再回退到 IPv6；仍可显式
@@ -167,7 +172,7 @@ KernelSU 的模块 Action 按钮执行 `honk-ctl restart` 并显示状态。WebU
 Actions -> build-module -> Run workflow
 ```
 
-它会从官方 `daeuniverse/honk` Releases 下载指定版本的 aarch64 musl `stock-full` 核心，读取 GitHub Release asset 的 SHA-256 并校验，随后打包 KernelSU/Magisk 模块 ZIP；同时附带对应上游源码和该版本的 doona 源码。无需在 Actions 中重新编译 Rust/eBPF 核心。
+它会检出指定的官方 `daeuniverse/honk` 提交，按上游流程先构建带 BTF 的 eBPF 对象，再在 ARM64 runner 上通过 Alpine 3.24 构建静态 musl 核心，嵌入官方固定版本 doona，最后打包 KernelSU/Magisk ZIP，并附带完全匹配的 Honk/doona 源码。
 
 Linux/WSL 本地构建（主机测试不能替代 PLZ110 真机验证）：
 
